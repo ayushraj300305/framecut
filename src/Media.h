@@ -1,0 +1,17 @@
+#import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
+#import "mpv/client.h"
+
+@interface Media : NSObject
+@property (nonatomic, readonly) NSView *view;
+@property (nonatomic, readonly) NSString *failure;
+@property (nonatomic, copy) void (^onEvent)(mpv_event *);
+- (int)command:(NSArray<NSString *> *)arguments;
+- (int)set:(NSString *)name value:(NSString *)value;
+- (double)number:(NSString *)name fallback:(double)fallback;
+- (NSString *)string:(NSString *)name;
+- (NSArray<NSDictionary *> *)tracks;
+- (void)measureBlackBorders:(void (^)(double scale))completion;
+- (NSString *)errorText:(int)error;
+- (void)shutdown;
+@end

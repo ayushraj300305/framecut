@@ -1,0 +1,1046 @@
+#import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
+#import "Media.h"
+
+static NSColor *Color(unsigned rgb) {
+    return [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0 green:((rgb >> 8) & 255) / 255.0
+                               blue:(rgb & 255) / 255.0 alpha:1];
+}
+static NSColor *Accent(void) { return Color(0xF7AB68); }
+static NSColor *Ink(void) { return Color(0xF3F3F8); }
+static NSColor *Muted(void) { return Color(0xA4A5B5); }
+
+static NSTextField *Label(NSString *text, CGFloat size, NSFontWeight weight, NSColor *color) {
+    NSTextField *field = [NSTextField labelWithString:text];
+    field.font = [NSFont systemFontOfSize:size weight:weight];
+    field.textColor = color;
+    field.lineBreakMode = NSLineBreakByTruncatingTail;
+    return field;
+}
+
+static NSImage *Symbol(NSString *name, NSString *label, CGFloat size) {
+    NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:label];
+    return [image imageWithSymbolConfiguration:
+            [NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightMedium]];
+}
+
+static NSView *Panel(NSColor *color, CGFloat radius) {
+    NSView *view = [[NSView alloc] init];
+    view.wantsLayer = YES;
+    view.layer.backgroundColor = color.CGColor;
+    view.layer.cornerRadius = radius;
+    return view;
+}
+
+static void Place(NSView *view, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
+    view.frame = NSMakeRect(x, y, fmax(0, w), fmax(0, h));
+}
+
+@interface GlassPanel : NSView
+@property (nonatomic, readonly) NSView *contents;
+- (instancetype)initWithRadius:(CGFloat)radius tint:(NSColor *)tint interactive:(BOOL)interactive;
+@end
+
+@implementation GlassPanel
+- (instancetype)initWithRadius:(CGFloat)radius tint:(NSColor *)tint interactive:(BOOL)interactive {
+    self = [super initWithFrame:NSZeroRect];
+    if (!self) return nil;
+    _contents = [[NSView alloc] initWithFrame:self.bounds];
+    _contents.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    NSView *material;
+    if (@available(macOS 26.0, *)) {
+        NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:self.bounds];
+        glass.cornerRadius = radius;
+        glass.tintColor = tint;
+        glass.contentView = _contents;
+        if (@available(macOS 27.0, *)) glass.effectIsInteractive = interactive;
+        material = glass;
+    } else {
+        NSVisualEffectView *blur = [[NSVisualEffectView alloc] initWithFrame:self.bounds];
+        blur.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        blur.material = NSVisualEffectMaterialHUDWindow;
+        blur.state = NSVisualEffectStateActive;
+        blur.wantsLayer = YES;
+        blur.layer.cornerRadius = radius;
+        blur.layer.masksToBounds = YES;
+        [blur addSubview:_contents];
+        material = blur;
+    }
+    material.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [self addSubview:material];
+    return self;
+}
+@end
+
+@interface PlayerWindow : NSWindow
+@end
+@implementation PlayerWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
+
+@interface TimelineSlider : NSSlider
+@property (nonatomic, readonly, getter=isScrubbing) BOOL scrubbing;
+@end
+
+@implementation TimelineSlider {
+    BOOL _scrubbing;
+}
+- (BOOL)isScrubbing { return _scrubbing; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (void)updatePositionForEvent:(NSEvent *)event {
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    NSRect track = NSInsetRect(self.bounds, 8, 0);
+    CGFloat fraction = (point.x - NSMinX(track)) / fmax(1, NSWidth(track));
+    self.doubleValue = self.minValue + fmax(0, fmin(1, fraction)) * (self.maxValue - self.minValue);
+    [self sendAction:self.action to:self.target];
+}
+- (void)mouseDown:(NSEvent *)event {
+    if (!self.enabled) return;
+    _scrubbing = YES;
+    [self updatePositionForEvent:event];
+}
+- (void)mouseDragged:(NSEvent *)event {
+    if (_scrubbing) [self updatePositionForEvent:event];
+}
+- (void)mouseUp:(NSEvent *)event {
+    if (!_scrubbing) return;
+    _scrubbing = NO;
+    [self updatePositionForEvent:event];
+}
+@end
+
+typedef struct {
+    __unsafe_unretained NSString *label;
+    double ratio;
+} CropPreset;
+
+static const CropPreset CropPresets[] = {
+    {@"1:1", 1.0}, {@"4:3", 4.0 / 3.0}, {@"3:2", 3.0 / 2.0}, {@"16:10.4", 16.0 / 10.4},
+    {@"16:10", 16.0 / 10.0}, {@"16:9", 16.0 / 9.0}, {@"1.85:1", 1.85}, {@"2.35:1", 2.35}, {@"2.39:1", 2.39}
+};
+
+@class Player;
+@interface Stage : NSView
+@property (nonatomic, weak) Player *player;
+@end
+
+@interface Player : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@property (nonatomic, strong) PlayerWindow *window;
+@property (nonatomic, strong) Stage *stage;
+@property (nonatomic, strong) Media *media;
+@property (nonatomic, strong) NSView *header, *controls, *welcome;
+@property (nonatomic, strong) GlassPanel *badge, *titleGlass, *sourceGlass, *timelineGlass,
+    *transportGlass, *volumeGlass, *toolsGlass;
+@property (nonatomic, strong) CAGradientLayer *backdrop;
+@property (nonatomic, strong) NSTextField *brand, *filename, *headline, *welcomeDetail, *clock, *endTime;
+@property (nonatomic, strong) NSButton *headerOpen, *headerLink, *welcomeOpen, *welcomeLink;
+@property (nonatomic, strong) NSButton *play, *back, *forward, *mute, *video, *audio, *subs, *crop, *speed, *fullscreen;
+@property (nonatomic, strong) TimelineSlider *timeline;
+@property (nonatomic, strong) NSSlider *volume;
+@property (nonatomic, strong) NSTimer *poll;
+@property (nonatomic, copy) NSString *sourceTitle, *cropValue;
+@property (nonatomic) BOOL loaded, loading, edge, standard, transitioning, pendingEdge, live;
+@property (nonatomic) NSRect priorFrame;
+@property (nonatomic) NSWindowStyleMask priorStyle;
+@property (nonatomic) NSWindowCollectionBehavior priorBehavior;
+@property (nonatomic) NSApplicationPresentationOptions priorPresentation;
+@property (nonatomic) BOOL priorMovable;
+@property (nonatomic) BOOL priorShadow;
+@property (nonatomic) BOOL windowFill, edgeFill;
+@property (nonatomic, strong) NSNumber *cropFillOverride;
+@property (nonatomic) NSInteger cropPreset;
+@property (nonatomic) NSUInteger framingRevision;
+@property (nonatomic) NSTimeInterval lastMouse, seekDisplayUntil;
+@property (nonatomic) double seekTarget;
+- (void)layout;
+- (void)activity;
+- (void)surfaceClick:(NSEvent *)event;
+- (void)openLocation:(NSString *)location title:(NSString *)title;
+- (void)togglePlay:(id)sender;
+- (void)stepBack:(id)sender;
+- (void)stepForward:(id)sender;
+- (void)toggleMute:(id)sender;
+- (void)toggleEdge:(id)sender;
+- (void)toggleStandard:(id)sender;
+- (BOOL)leaveFullscreen;
+@end
+
+@implementation Stage
+- (void)resizeSubviewsWithOldSize:(NSSize)oldSize { [self.player layout]; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *area in self.trackingAreas.copy) [self removeTrackingArea:area];
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingInVisibleRect | NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
+                NSTrackingActiveInKeyWindow owner:self userInfo:nil]];
+}
+- (void)mouseEntered:(NSEvent *)event { [self.player activity]; }
+- (void)mouseMoved:(NSEvent *)event { [self.player activity]; }
+- (NSView *)hitTest:(NSPoint)point {
+    NSView *hit = [super hitTest:point];
+    if ([hit isKindOfClass:NSControl.class] && ![hit isKindOfClass:NSTextField.class]) return hit;
+    return hit ? self : nil;
+}
+- (void)mouseDown:(NSEvent *)event { [self.player surfaceClick:event]; }
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    return [sender.draggingPasteboard canReadObjectForClasses:@[NSURL.class] options:@{}] ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    NSArray<NSURL *> *urls = [sender.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{}];
+    NSURL *url = urls.firstObject;
+    if (!url) return NO;
+    if (url.isFileURL) {
+        NSNumber *directory;
+        [url getResourceValue:&directory forKey:NSURLIsDirectoryKey error:nil];
+        if (directory.boolValue) return NO;
+        [self.player openLocation:url.path title:url.lastPathComponent];
+        return YES;
+    }
+    if (!url.host.length || ![@[@"http", @"https"] containsObject:url.scheme.lowercaseString]) return NO;
+    [self.player openLocation:url.absoluteString title:url.host];
+    return YES;
+}
+@end
+
+@implementation Player
+- (NSButton *)button:(NSString *)text symbol:(NSString *)symbol action:(SEL)action {
+    NSButton *button = [NSButton buttonWithTitle:text ?: @"" target:self action:action];
+    button.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+    button.bezelStyle = NSBezelStyleRecessed;
+    button.showsBorderOnlyWhileMouseInside = YES;
+    button.contentTintColor = Ink();
+    button.focusRingType = NSFocusRingTypeDefault;
+    if (symbol) {
+        button.image = Symbol(symbol, text, 14);
+        button.imagePosition = text.length ? NSImageLeft : NSImageOnly;
+        button.imageHugsTitle = YES;
+    }
+    return button;
+}
+- (NSButton *)icon:(NSString *)symbol label:(NSString *)label action:(SEL)action {
+    NSButton *button = [self button:@"" symbol:symbol action:action];
+    button.toolTip = label;
+    [button setAccessibilityLabel:label];
+    return button;
+}
+- (void)styleWelcomeButton:(NSButton *)button primary:(BOOL)primary {
+    button.showsBorderOnlyWhileMouseInside = NO;
+    if (@available(macOS 26.0, *)) {
+        button.bezelStyle = NSBezelStyleGlass;
+        button.controlSize = NSControlSizeLarge;
+        if (primary) {
+            button.bezelColor = Accent();
+            button.tintProminence = NSTintProminenceSecondary;
+        }
+    } else {
+        button.bezelStyle = NSBezelStyleRounded;
+        if (primary) button.bezelColor = Accent();
+    }
+}
+- (NSSlider *)slider:(double)maximum action:(SEL)action {
+    NSSlider *slider = [NSSlider sliderWithValue:0 minValue:0 maxValue:maximum target:self action:action];
+    slider.controlSize = NSControlSizeSmall;
+    slider.continuous = YES;
+    slider.trackFillColor = Accent();
+    return slider;
+}
+- (void)applicationWillFinishLaunching:(NSNotification *)notification {
+    [self buildMenus];
+    self.media = [[Media alloc] init];
+    __weak Player *weakSelf = self;
+    self.media.onEvent = ^(mpv_event *event) { [weakSelf consumeEvent:event]; };
+
+    NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+        NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
+    self.window = [[PlayerWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1024, 632)
+                                                styleMask:style backing:NSBackingStoreBuffered defer:NO];
+    self.window.delegate = self;
+    self.window.title = @"Framecut";
+    self.window.titleVisibility = NSWindowTitleHidden;
+    self.window.titlebarAppearsTransparent = YES;
+    self.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    self.window.backgroundColor = NSColor.blackColor;
+    self.window.minSize = NSMakeSize(680, 420);
+    self.window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+    self.window.acceptsMouseMovedEvents = YES;
+    self.window.releasedWhenClosed = NO;
+
+    self.stage = [[Stage alloc] initWithFrame:self.window.contentView.bounds];
+    self.stage.player = self;
+    self.stage.wantsLayer = YES;
+    self.stage.layer.backgroundColor = NSColor.blackColor.CGColor;
+    self.stage.appearance = self.window.appearance;
+    [self.stage registerForDraggedTypes:@[NSPasteboardTypeFileURL, NSPasteboardTypeURL]];
+    [self.stage addSubview:self.media.view];
+    self.window.contentView = self.stage;
+
+    self.edgeFill = YES;
+    self.cropPreset = -1;
+    [self buildWelcome];
+    [self buildChrome];
+    [self layout];
+    [self updateState];
+    self.poll = [NSTimer timerWithTimeInterval:0.15 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.poll forMode:NSRunLoopCommonModes];
+    [self installKeys];
+}
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    [self.window center];
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
+    [self.window makeKeyAndOrderFront:nil];
+    return YES;
+}
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    [self.poll invalidate];
+    [self.media shutdown];
+}
+- (void)windowWillClose:(NSNotification *)notification {
+    if (self.edge) [self setEdgeFullscreen:NO];
+    if (self.loaded) [self.media set:@"pause" value:@"yes"];
+}
+- (void)application:(NSApplication *)application openFiles:(NSArray<NSString *> *)filenames {
+    NSString *path = filenames.firstObject;
+    if (path) [self openLocation:path title:path.lastPathComponent];
+    [application replyToOpenOrPrint:path ? NSApplicationDelegateReplySuccess : NSApplicationDelegateReplyFailure];
+}
+- (void)buildWelcome {
+    self.welcome = Panel(Color(0x11121C), 0);
+    self.backdrop = [CAGradientLayer layer];
+    self.backdrop.type = kCAGradientLayerRadial;
+    self.backdrop.colors = @[(id)Color(0x403448).CGColor, (id)Color(0x222738).CGColor, (id)Color(0x0E111B).CGColor];
+    self.backdrop.locations = @[@0, @0.44, @1];
+    self.backdrop.startPoint = CGPointMake(0.5, 0.59);
+    self.backdrop.endPoint = CGPointMake(1.0, 1.0);
+    [self.welcome.layer addSublayer:self.backdrop];
+    [self.stage addSubview:self.welcome];
+
+    self.badge = [[GlassPanel alloc] initWithRadius:25 tint:[Accent() colorWithAlphaComponent:0.20] interactive:NO];
+    NSImageView *mark = [NSImageView imageViewWithImage:Symbol(@"play.rectangle", @"Video", 32)];
+    mark.contentTintColor = Accent();
+    Place(mark, 15, 15, 40, 40);
+    [self.badge.contents addSubview:mark];
+    [self.welcome addSubview:self.badge];
+
+    self.headline = Label(@"Open a video", 40, NSFontWeightSemibold, Ink());
+    self.headline.alignment = NSTextAlignmentCenter;
+    [self.welcome addSubview:self.headline];
+
+    self.welcomeDetail = Label(@"Drop a movie here or paste a streaming link.", 14, NSFontWeightRegular, Muted());
+    self.welcomeDetail.alignment = NSTextAlignmentCenter;
+    [self.welcome addSubview:self.welcomeDetail];
+
+    self.welcomeOpen = [self button:@"Open File" symbol:@"folder" action:@selector(openFile:)];
+    [self styleWelcomeButton:self.welcomeOpen primary:YES];
+    [self.welcome addSubview:self.welcomeOpen];
+
+    self.welcomeLink = [self button:@"Open Link" symbol:@"link" action:@selector(openLink:)];
+    [self styleWelcomeButton:self.welcomeLink primary:NO];
+    [self.welcome addSubview:self.welcomeLink];
+}
+- (void)buildChrome {
+    NSColor *glassTint = [Color(0x181B24) colorWithAlphaComponent:0.32];
+    self.header = [[NSView alloc] init];
+    self.titleGlass = [[GlassPanel alloc] initWithRadius:18 tint:glassTint interactive:NO];
+    self.sourceGlass = [[GlassPanel alloc] initWithRadius:18 tint:glassTint interactive:YES];
+    self.brand = Label(@"Framecut", 15, NSFontWeightSemibold, Ink());
+    self.filename = Label(@"", 12, NSFontWeightMedium, Muted());
+    self.headerOpen = [self icon:@"folder" label:@"Open File" action:@selector(openFile:)];
+    self.headerLink = [self icon:@"link" label:@"Open Link" action:@selector(openLink:)];
+    for (NSView *view in @[self.brand, self.filename]) [self.titleGlass.contents addSubview:view];
+    for (NSView *view in @[self.headerOpen, self.headerLink]) [self.sourceGlass.contents addSubview:view];
+    [self.header addSubview:self.titleGlass];
+    [self.header addSubview:self.sourceGlass];
+    [self.stage addSubview:self.header];
+
+    self.controls = [[NSView alloc] init];
+    self.timelineGlass = [[GlassPanel alloc] initWithRadius:19 tint:glassTint interactive:YES];
+    self.transportGlass = [[GlassPanel alloc] initWithRadius:20 tint:glassTint interactive:YES];
+    self.volumeGlass = [[GlassPanel alloc] initWithRadius:20 tint:glassTint interactive:YES];
+    self.toolsGlass = [[GlassPanel alloc] initWithRadius:20 tint:glassTint interactive:YES];
+    self.clock = Label(@"0:00", 11, NSFontWeightMedium, Ink());
+    self.endTime = Label(@"0:00", 11, NSFontWeightMedium, Ink());
+    self.clock.font = self.endTime.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
+    self.endTime.alignment = NSTextAlignmentRight;
+    self.timeline = [[TimelineSlider alloc] init];
+    self.timeline.minValue = 0;
+    self.timeline.maxValue = 100;
+    self.timeline.target = self;
+    self.timeline.action = @selector(seek:);
+    self.timeline.controlSize = NSControlSizeSmall;
+    self.timeline.trackFillColor = Accent();
+    [self.timeline setAccessibilityLabel:@"Playback position"];
+    self.play = [self icon:@"play.fill" label:@"Play" action:@selector(togglePlay:)];
+    self.play.contentTintColor = Accent();
+    self.back = [self icon:@"gobackward.10" label:@"Back 10 seconds" action:@selector(stepBack:)];
+    self.forward = [self icon:@"goforward.10" label:@"Forward 10 seconds" action:@selector(stepForward:)];
+    self.mute = [self icon:@"speaker.wave.2" label:@"Mute" action:@selector(toggleMute:)];
+    self.volume = [self slider:100 action:@selector(changeVolume:)];
+    [self.volume setAccessibilityLabel:@"Volume"];
+    self.video = [self icon:@"film" label:@"Video Tracks" action:@selector(videoMenu:)];
+    self.audio = [self icon:@"waveform" label:@"Audio Tracks" action:@selector(audioMenu:)];
+    self.subs = [self icon:@"captions.bubble" label:@"Subtitles" action:@selector(subMenu:)];
+    self.crop = [self icon:@"crop" label:@"Crop and Framing" action:@selector(cropMenu:)];
+    self.speed = [self button:@"1×" symbol:nil action:@selector(speedMenu:)];
+    self.speed.toolTip = @"Playback Speed";
+    [self.speed setAccessibilityLabel:@"Playback Speed"];
+    self.fullscreen = [self icon:@"arrow.up.left.and.arrow.down.right" label:@"Fullscreen Options" action:@selector(fullscreenMenu:)];
+    for (NSView *view in @[self.clock, self.endTime, self.timeline]) [self.timelineGlass.contents addSubview:view];
+    for (NSView *view in @[self.back, self.play, self.forward]) [self.transportGlass.contents addSubview:view];
+    for (NSView *view in @[self.mute, self.volume]) [self.volumeGlass.contents addSubview:view];
+    for (NSView *view in @[self.video, self.audio, self.subs, self.crop, self.speed, self.fullscreen])
+        [self.toolsGlass.contents addSubview:view];
+    for (NSView *view in @[self.timelineGlass, self.transportGlass, self.volumeGlass, self.toolsGlass])
+        [self.controls addSubview:view];
+    [self.stage addSubview:self.controls];
+}
+- (void)layout {
+    NSSize size = self.stage.bounds.size;
+    if (size.width <= 0 || size.height <= 0) return;
+    CGFloat width = size.width, height = size.height;
+    Place(self.media.view, 0, 0, width, height);
+    Place(self.welcome, 0, 0, width, height);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.backdrop.frame = self.welcome.bounds;
+    [CATransaction commit];
+    CGFloat middle = round(height * 0.5);
+    Place(self.badge, round(width / 2 - 35), middle + 50, 70, 70);
+    Place(self.headline, 30, middle - 8, width - 60, 52);
+    Place(self.welcomeDetail, 35, middle - 42, width - 70, 36);
+    Place(self.welcomeOpen, round(width / 2 - 140), middle - 98, 132, 42);
+    Place(self.welcomeLink, round(width / 2 + 8), middle - 98, 132, 42);
+
+    BOOL fullscreen = self.edge || self.standard;
+    Place(self.header, 0, height - 52, width, 52);
+    CGFloat titleX = fullscreen ? 16 : 92;
+    CGFloat titleWidth = self.loaded ? fmin(width - titleX - 112,
+        104 + self.filename.intrinsicContentSize.width) : 98;
+    Place(self.titleGlass, titleX, 8, titleWidth, 36);
+    Place(self.brand, 14, 7, 74, 22);
+    Place(self.filename, 88, 8, titleWidth - 102, 20);
+    Place(self.sourceGlass, width - 96, 8, 80, 36);
+    Place(self.headerOpen, 4, 2, 36, 32);
+    Place(self.headerLink, 40, 2, 36, 32);
+
+    CGFloat panel = fmin(width - 40, 840);
+    Place(self.controls, floor((width - panel) / 2), fullscreen ? 24 : 18, panel, 86);
+    Place(self.timelineGlass, 0, 48, panel, 38);
+    Place(self.clock, 16, 10, 62, 18);
+    Place(self.timeline, 82, 9, panel - 164, 20);
+    Place(self.endTime, panel - 78, 10, 62, 18);
+    Place(self.transportGlass, 0, 0, 130, 40);
+    Place(self.back, 6, 3, 36, 34);
+    Place(self.play, 46, 3, 38, 34);
+    Place(self.forward, 88, 3, 36, 34);
+    Place(self.volumeGlass, 140, 0, 133, 40);
+    Place(self.mute, 6, 3, 34, 34);
+    Place(self.volume, 40, 9, 80, 22);
+    Place(self.toolsGlass, panel - 246, 0, 246, 40);
+    Place(self.video, 6, 3, 36, 34);
+    Place(self.audio, 45, 3, 36, 34);
+    Place(self.subs, 84, 3, 36, 34);
+    Place(self.crop, 123, 3, 36, 34);
+    Place(self.speed, 162, 3, 38, 34);
+    Place(self.fullscreen, 204, 3, 36, 34);
+}
+- (void)presentAlert:(NSAlert *)alert {
+    if (self.window.visible) [alert beginSheetModalForWindow:self.window completionHandler:nil];
+    else [alert runModal];
+}
+- (void)showError:(NSString *)message detail:(NSString *)detail {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = message;
+    alert.informativeText = detail;
+    [self presentAlert:alert];
+}
+- (void)openFile:(id)sender {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.message = @"Choose a movie or episode.";
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+        if (result == NSModalResponseOK) [self openLocation:panel.URL.path title:panel.URL.lastPathComponent];
+    }];
+}
+- (void)openLink:(id)sender {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Open a video link";
+    alert.informativeText = @"Paste an HTTP or HTTPS media link or stream URL.";
+    [alert addButtonWithTitle:@"Play"];
+    [alert addButtonWithTitle:@"Cancel"];
+    NSTextField *entry = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 370, 25)];
+    entry.placeholderString = @"https://example.com/video.m3u8";
+    alert.accessoryView = entry;
+    alert.window.initialFirstResponder = entry;
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+        if (result != NSAlertFirstButtonReturn) return;
+        NSString *text = [entry.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSURL *url = [NSURL URLWithString:text];
+        if (!url.host.length || ![@[@"http", @"https"] containsObject:url.scheme.lowercaseString]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self showError:@"That link isn’t valid" detail:@"Enter a complete HTTP or HTTPS URL."];
+            });
+            return;
+        }
+        [self openLocation:url.absoluteString title:url.host];
+    }];
+}
+- (void)openLocation:(NSString *)location title:(NSString *)title {
+    [self.window makeKeyAndOrderFront:nil];
+    if (self.media.failure) {
+        [self showError:@"Can’t start playback" detail:self.media.failure];
+        return;
+    }
+    self.sourceTitle = title;
+    self.loading = YES;
+    self.loaded = NO;
+    self.seekDisplayUntil = 0;
+    [self resetCrop:nil];
+    [self.media set:@"pause" value:@"no"];
+    [self.media set:@"vid" value:@"auto"];
+    [self.media set:@"aid" value:@"auto"];
+    [self.media set:@"sid" value:@"auto"];
+    int result = [self.media command:@[@"loadfile", location, @"replace"]];
+    if (result < 0) [self playbackFailed:result];
+    [self updateState];
+}
+- (void)consumeEvent:(mpv_event *)event {
+    switch (event->event_id) {
+        case MPV_EVENT_FILE_LOADED:
+            self.loaded = YES;
+            self.loading = NO;
+            [self applyFraming];
+            [self activity];
+            [self updateState];
+            break;
+        case MPV_EVENT_VIDEO_RECONFIG:
+            if (self.loaded && self.cropPreset >= 0) [self applyCropPreset:self.cropPreset reportError:NO];
+            break;
+        case MPV_EVENT_END_FILE: {
+            mpv_event_end_file *end = event->data;
+            if (end && end->reason == MPV_END_FILE_REASON_ERROR) [self playbackFailed:end->error];
+            break;
+        }
+        default: break;
+    }
+}
+- (void)playbackFailed:(int)error {
+    self.loaded = self.loading = NO;
+    [self updateState];
+    self.headline.stringValue = @"Couldn’t play this video";
+    self.welcomeDetail.stringValue = [NSString stringWithFormat:@"%@. Open another file or link.", [self.media errorText:error].capitalizedString];
+}
+- (void)updateState {
+    self.welcome.hidden = self.loaded;
+    self.headline.stringValue = self.loading ? @"Opening video…" : @"Open a video";
+    self.welcomeDetail.stringValue = self.loading ? self.sourceTitle ?: @"" : @"Drop a movie here or paste a streaming link.";
+    self.welcomeOpen.hidden = self.welcomeLink.hidden = self.loading;
+    self.filename.stringValue = self.loaded ? ([self.media string:@"media-title"] ?: self.sourceTitle ?: @"") : @"";
+    self.sourceGlass.hidden = !self.loaded;
+    self.window.title = self.loaded ? self.filename.stringValue : @"Framecut";
+    [self layout];
+    [self refreshVisibility];
+    [self tick:nil];
+}
+- (void)refreshVisibility {
+    BOOL fullscreen = self.edge || self.standard;
+    BOOL paused = [[self.media string:@"pause"] isEqualToString:@"yes"];
+    BOOL expired = NSProcessInfo.processInfo.systemUptime - self.lastMouse > 3.2;
+    NSPoint mouse = self.window.mouseLocationOutsideOfEventStream;
+    BOOL nearControls = NSPointInRect([self.stage convertPoint:mouse fromView:nil],
+                                      NSInsetRect(self.controls.frame, -8, -10));
+    BOOL hide = fullscreen && self.loaded && !paused && expired && !nearControls && !self.window.attachedSheet;
+    if (!self.controls.hidden && hide && self.window.isKeyWindow) [NSCursor setHiddenUntilMouseMoves:YES];
+    self.controls.hidden = !self.loaded || hide;
+    self.header.hidden = self.edge || hide;
+}
+- (void)activity {
+    self.lastMouse = NSProcessInfo.processInfo.systemUptime;
+    [self refreshVisibility];
+}
+static NSString *TimeString(double seconds) {
+    NSInteger time = fmax(0, floor(seconds));
+    if (time >= 3600) return [NSString stringWithFormat:@"%ld:%02ld:%02ld", time / 3600, time / 60 % 60, time % 60];
+    return [NSString stringWithFormat:@"%ld:%02ld", time / 60, time % 60];
+}
+- (void)tick:(NSTimer *)timer {
+    if (!self.loaded || !self.window.visible) return;
+    double duration = [self.media number:@"duration" fallback:0];
+    double position = [self.media number:@"time-pos" fallback:0];
+    BOOL seekable = [[self.media string:@"seekable"] isEqualToString:@"yes"];
+    self.live = duration <= 0;
+    self.timeline.enabled = seekable && !self.live;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (fabs(position - self.seekTarget) < 0.5) self.seekDisplayUntil = 0;
+    BOOL showingSeek = self.timeline.scrubbing || now < self.seekDisplayUntil;
+    if (!showingSeek) self.timeline.doubleValue = duration > 0 ? 100 * position / duration : 0;
+    self.clock.stringValue = TimeString(showingSeek ? duration * self.timeline.doubleValue / 100 : position);
+    self.endTime.stringValue = self.live ? @"LIVE" : TimeString(duration);
+    BOOL stopped = [[self.media string:@"pause"] isEqualToString:@"yes"] ||
+                   [[self.media string:@"eof-reached"] isEqualToString:@"yes"];
+    NSString *playLabel = stopped ? @"Play" : @"Pause";
+    if (![self.play.toolTip isEqualToString:playLabel]) {
+        self.play.image = Symbol(stopped ? @"play.fill" : @"pause.fill", playLabel, 16);
+        self.play.toolTip = playLabel;
+        [self.play setAccessibilityLabel:playLabel];
+    }
+    BOOL muted = [[self.media string:@"mute"] isEqualToString:@"yes"];
+    NSString *muteLabel = muted ? @"Unmute" : @"Mute";
+    if (![self.mute.toolTip isEqualToString:muteLabel]) {
+        self.mute.image = Symbol(muted ? @"speaker.slash" : @"speaker.wave.2", muteLabel, 14);
+        self.mute.toolTip = muteLabel;
+        [self.mute setAccessibilityLabel:muteLabel];
+    }
+    self.volume.doubleValue = [self.media number:@"volume" fallback:100];
+    self.speed.title = [NSString stringWithFormat:@"%g×", [self.media number:@"speed" fallback:1]];
+    [self refreshVisibility];
+}
+- (void)togglePlay:(id)sender {
+    if (!self.loaded) return;
+    if ([[self.media string:@"eof-reached"] isEqualToString:@"yes"]) {
+        [self.media command:@[@"seek", @"0", @"absolute+exact"]];
+        [self.media set:@"pause" value:@"no"];
+    } else {
+        [self.media command:@[@"cycle", @"pause"]];
+    }
+    [self activity];
+}
+- (void)stepBack:(id)sender {
+    if (self.loaded) [self.media command:@[@"seek", @"-10", @"relative+exact"]];
+    [self activity];
+}
+- (void)stepForward:(id)sender {
+    if (self.loaded) [self.media command:@[@"seek", @"10", @"relative+exact"]];
+    [self activity];
+}
+- (void)seek:(TimelineSlider *)sender {
+    if (!self.loaded || !self.timeline.enabled) return;
+    double duration = [self.media number:@"duration" fallback:0];
+    self.seekTarget = duration * sender.doubleValue / 100.0;
+    self.clock.stringValue = TimeString(self.seekTarget);
+    if (!sender.scrubbing) {
+        self.seekDisplayUntil = NSProcessInfo.processInfo.systemUptime + 3;
+        int result = [self.media command:@[@"seek", @(sender.doubleValue).stringValue, @"absolute-percent+exact"]];
+        if (result < 0) self.seekDisplayUntil = 0;
+    }
+    [self activity];
+}
+- (void)toggleMute:(id)sender {
+    if (self.loaded) [self.media command:@[@"cycle", @"mute"]];
+    [self activity];
+}
+- (void)changeVolume:(NSSlider *)sender {
+    [self.media set:@"volume" value:sender.stringValue];
+    if (sender.doubleValue > 0) [self.media set:@"mute" value:@"no"];
+}
+- (void)surfaceClick:(NSEvent *)event {
+    [self activity];
+    if (event.clickCount == 2) [self toggleEdge:nil];
+}
+- (void)installKeys {
+    __weak Player *weakSelf = self;
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+        Player *player = weakSelf;
+        if (event.window != player.window || player.window.attachedSheet ||
+            (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))) return event;
+        if (event.keyCode == 53 && [player leaveFullscreen]) return nil;
+        if (!player.loaded) return event;
+        if ([player.window.firstResponder isKindOfClass:NSControl.class] && event.keyCode == 49) return event;
+        switch (event.keyCode) {
+            case 49: [player togglePlay:nil]; return nil;
+            case 123: [player stepBack:nil]; return nil;
+            case 124: [player stepForward:nil]; return nil;
+            case 125: case 126: {
+                double delta = event.keyCode == 125 ? -5 : 5;
+                double volume = fmax(0, fmin(100, [player.media number:@"volume" fallback:100] + delta));
+                [player.media set:@"volume" value:@(volume).stringValue];
+                [player activity];
+                return nil;
+            }
+            default: return event;
+        }
+    }];
+}
+
+- (NSMenuItem *)item:(NSString *)title action:(SEL)action payload:(id)payload on:(BOOL)on {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
+    item.target = self;
+    item.representedObject = payload;
+    item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    return item;
+}
+- (void)popup:(NSMenu *)menu sender:(NSButton *)sender {
+    [self activity];
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(sender.bounds) + 4) inView:sender];
+    [self activity];
+}
+- (void)tracksFor:(NSString *)type property:(NSString *)property sender:(NSButton *)sender {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:sender.toolTip];
+    NSString *selected = [self.media string:property];
+    [menu addItem:[self item:@"Off" action:@selector(selectTrack:) payload:@[property, @"no"]
+                          on:!selected || [selected isEqualToString:@"no"]]];
+    for (NSDictionary *track in [self.media tracks]) {
+        if (![track[@"type"] isEqualToString:type]) continue;
+        NSString *identifier = [track[@"id"] stringValue];
+        if (!identifier) continue;
+        NSMutableArray *info = [NSMutableArray array];
+        if ([track[@"title"] length]) [info addObject:track[@"title"]];
+        if ([track[@"lang"] length]) [info addObject:[track[@"lang"] uppercaseString]];
+        if ([track[@"codec"] length]) [info addObject:[track[@"codec"] uppercaseString]];
+        NSString *name = info.count ? [info componentsJoinedByString:@" · "] :
+            [NSString stringWithFormat:@"Track %@", identifier];
+        [menu addItem:[self item:name action:@selector(selectTrack:) payload:@[property, identifier]
+                              on:[track[@"selected"] boolValue]]];
+    }
+    if ([type isEqualToString:@"sub"]) {
+        [menu addItem:NSMenuItem.separatorItem];
+        [menu addItem:[self item:@"Add Subtitle File…" action:@selector(addSubtitle:) payload:nil on:NO]];
+    }
+    [self popup:menu sender:sender];
+}
+- (void)videoMenu:(NSButton *)sender { [self tracksFor:@"video" property:@"vid" sender:sender]; }
+- (void)audioMenu:(NSButton *)sender { [self tracksFor:@"audio" property:@"aid" sender:sender]; }
+- (void)subMenu:(NSButton *)sender { [self tracksFor:@"sub" property:@"sid" sender:sender]; }
+- (void)selectTrack:(NSMenuItem *)item {
+    NSArray *choice = item.representedObject;
+    int result = [self.media set:choice[0] value:choice[1]];
+    if (result < 0) [self showError:@"Can’t select that track" detail:[self.media errorText:result]];
+}
+- (void)addSubtitle:(id)sender {
+    if (!self.loaded) return;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.message = @"Choose a subtitle file, such as SRT, ASS, or VTT.";
+    panel.canChooseDirectories = NO;
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+        if (result == NSModalResponseOK) [self.media command:@[@"sub-add", panel.URL.path, @"select"]];
+    }];
+}
+- (void)speedMenu:(NSButton *)sender {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Playback Speed"];
+    double selected = [self.media number:@"speed" fallback:1];
+    for (NSNumber *speed in @[@0.5, @0.75, @1, @1.25, @1.5, @2]) {
+        [menu addItem:[self item:[speed.stringValue stringByAppendingString:@"×"] action:@selector(selectSpeed:)
+                         payload:speed on:speed.doubleValue == selected]];
+    }
+    [self popup:menu sender:sender];
+}
+- (void)selectSpeed:(NSMenuItem *)item { [self.media set:@"speed" value:[item.representedObject stringValue]]; }
+
+- (BOOL)fillsViewport {
+    if (self.cropValue.length) {
+        if (self.cropFillOverride) return self.cropFillOverride.boolValue;
+        if (!self.edge || !self.edgeFill || self.cropPreset < 0) return NO;
+        NSSize size = self.stage.bounds.size;
+        double displayRatio = size.width / fmax(size.height, 1);
+        return fabs(CropPresets[self.cropPreset].ratio / displayRatio - 1) < 0.01;
+    }
+    return self.edge ? self.edgeFill : self.windowFill;
+}
+- (void)measureFillForRevision:(NSUInteger)revision attempt:(NSUInteger)attempt {
+    double delay = attempt == 0 ? 0.25 : 0.65;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (revision != self.framingRevision || !self.loaded || !self.window.isVisible) return;
+        [self.media measureBlackBorders:^(double scale) {
+            if (revision != self.framingRevision || !self.loaded) return;
+            if (scale > 1) {
+                [self.media set:@"video-zoom" value:@(log2(scale)).stringValue];
+            } else if (scale == 0 && attempt < 3) {
+                [self measureFillForRevision:revision attempt:attempt + 1];
+            }
+        }];
+    });
+}
+- (void)applyFraming {
+    BOOL fill = [self fillsViewport];
+    NSUInteger revision = ++self.framingRevision;
+    [self.media set:@"video-zoom" value:@"0"];
+    [self.media set:@"panscan" value:fill ? @"1.0" : @"0.0"];
+    if (fill && self.loaded) [self measureFillForRevision:revision attempt:0];
+}
+- (void)selectFraming:(NSMenuItem *)item {
+    BOOL fill = [item.representedObject boolValue];
+    if (self.cropValue.length) self.cropFillOverride = @(fill);
+    else if (self.edge) self.edgeFill = fill;
+    else self.windowFill = fill;
+    [self applyFraming];
+}
+- (void)cropMenu:(NSButton *)sender {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Crop and Framing"];
+    BOOL fill = [self fillsViewport];
+    [menu addItem:[self item:@"Fit to Window" action:@selector(selectFraming:) payload:@NO on:!fill]];
+    [menu addItem:[self item:@"Fill Window" action:@selector(selectFraming:) payload:@YES on:fill]];
+    [menu addItem:NSMenuItem.separatorItem];
+    NSMenu *ratios = [[NSMenu alloc] initWithTitle:@"Crop to Aspect Ratio"];
+    for (NSInteger index = 0; index < (NSInteger)(sizeof(CropPresets) / sizeof(CropPresets[0])); index++) {
+        [ratios addItem:[self item:CropPresets[index].label action:@selector(selectCropPreset:)
+                            payload:@(index) on:self.cropPreset == index]];
+    }
+    NSMenuItem *ratioMenu = [[NSMenuItem alloc] initWithTitle:ratios.title action:nil keyEquivalent:@""];
+    ratioMenu.submenu = ratios;
+    [menu addItem:ratioMenu];
+    [menu addItem:[self item:@"Custom Crop…" action:@selector(customCrop:) payload:nil
+                          on:self.cropValue.length && self.cropPreset < 0]];
+    [menu addItem:[self item:@"Remove Crop" action:@selector(resetCrop:) payload:nil on:!self.cropValue.length]];
+    [self popup:menu sender:sender];
+}
+- (void)resetCrop:(id)sender {
+    [self.media set:@"video-crop" value:@""];
+    self.cropValue = nil;
+    self.cropPreset = -1;
+    self.cropFillOverride = nil;
+    [self applyFraming];
+}
+- (void)setCropRectangle:(NSString *)rectangle preset:(NSInteger)preset reportError:(BOOL)reportError {
+    BOOL changedPreset = reportError || self.cropPreset != preset;
+    if (!changedPreset && [self.cropValue isEqualToString:rectangle]) return;
+    int status = [self.media set:@"video-crop" value:rectangle];
+    if (status < 0) {
+        if (reportError) dispatch_async(dispatch_get_main_queue(), ^{
+            [self showError:@"Can’t apply crop" detail:[self.media errorText:status]];
+        });
+        return;
+    }
+    self.cropValue = rectangle;
+    self.cropPreset = preset;
+    if (changedPreset) self.cropFillOverride = nil;
+    [self applyFraming];
+}
+- (void)selectCropPreset:(NSMenuItem *)item {
+    [self applyCropPreset:[item.representedObject integerValue] reportError:YES];
+}
+- (void)applyCropPreset:(NSInteger)preset reportError:(BOOL)reportError {
+    NSInteger width = [self.media number:@"video-params/w" fallback:0];
+    NSInteger height = [self.media number:@"video-params/h" fallback:0];
+    if (width <= 0 || height <= 0) {
+        if (reportError) [self showError:@"Choose a video track first" detail:@"Aspect-ratio crop requires an active video image."];
+        return;
+    }
+    double pixelAspect = [self.media number:@"video-params/par" fallback:1];
+    NSInteger rotation = [self.media number:@"video-params/rotate" fallback:0];
+    double ratio = CropPresets[preset].ratio;
+    if (rotation % 180 == 90) ratio = 1 / ratio;
+    double storageRatio = ratio / (pixelAspect > 0 ? pixelAspect : 1);
+    NSInteger w = width, h = height;
+    if ((double)width / height > storageRatio) w = MAX(1, (NSInteger)lround(height * storageRatio));
+    else h = MAX(1, (NSInteger)lround(width / storageRatio));
+
+    NSString *rectangle = [NSString stringWithFormat:@"%ldx%ld+%ld+%ld", w, h, (width - w) / 2, (height - h) / 2];
+    [self setCropRectangle:rectangle preset:preset reportError:reportError];
+}
+- (void)customCrop:(id)sender {
+    NSInteger width = [self.media number:@"width" fallback:0], height = [self.media number:@"height" fallback:0];
+    if (width <= 0 || height <= 0) {
+        [self showError:@"Choose a video track first" detail:@"Custom crop requires an active video image."];
+        return;
+    }
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Custom crop";
+    alert.informativeText = [NSString stringWithFormat:@"Source is %ld × %ld pixels. X and Y are measured from the top-left.", width, height];
+    [alert addButtonWithTitle:@"Apply Crop"];
+    [alert addButtonWithTitle:@"Cancel"];
+    NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 310, 55)];
+    NSArray *labels = @[@"Width", @"Height", @"X", @"Y"];
+    NSMutableArray<NSTextField *> *fields = [NSMutableArray array];
+    NSArray *values = self.cropValue ? [self.cropValue componentsSeparatedByCharactersInSet:
+                                        [NSCharacterSet characterSetWithCharactersInString:@"x+"]]
+                                     : @[@(width).stringValue, @(height).stringValue, @"0", @"0"];
+    for (NSUInteger i = 0; i < labels.count; i++) {
+        NSTextField *label = [NSTextField labelWithString:labels[i]];
+        Place(label, i * 78, 32, 68, 17);
+        [accessory addSubview:label];
+        NSTextField *field = [[NSTextField alloc] init];
+        field.stringValue = values[i];
+        [field setAccessibilityLabel:labels[i]];
+        Place(field, i * 78, 4, 68, 24);
+        [accessory addSubview:field];
+        [fields addObject:field];
+    }
+    alert.accessoryView = accessory;
+    alert.window.initialFirstResponder = fields.firstObject;
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+        if (result != NSAlertFirstButtonReturn) return;
+        NSInteger dimensions[4] = {0};
+        BOOL valid = YES;
+        for (NSUInteger i = 0; i < fields.count; i++) {
+            NSScanner *scanner = [NSScanner scannerWithString:fields[i].stringValue];
+            valid &= [scanner scanInteger:&dimensions[i]] && scanner.isAtEnd && dimensions[i] >= 0;
+        }
+        NSInteger w = dimensions[0], h = dimensions[1], x = dimensions[2], y = dimensions[3];
+        valid &= w > 0 && h > 0 && w <= width && h <= height && x <= width - w && y <= height - h;
+        if (!valid) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self showError:@"Crop must fit inside the source frame" detail:@"Use positive whole numbers for width and height, and zero or positive values for X and Y."];
+            });
+            return;
+        }
+        NSString *crop = [NSString stringWithFormat:@"%ldx%ld+%ld+%ld", w, h, x, y];
+        [self setCropRectangle:crop preset:-1 reportError:YES];
+    }];
+}
+- (void)fullscreenMenu:(NSButton *)sender {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Fullscreen"];
+    [menu addItem:[self item:self.standard ? @"Exit Standard Fullscreen" : @"Standard Fullscreen"
+                      action:@selector(toggleStandard:) payload:nil on:self.standard]];
+    [menu addItem:[self item:self.edge ? @"Exit Edge-to-Edge Fullscreen" : @"Edge-to-Edge Fullscreen"
+                      action:@selector(toggleEdge:) payload:nil on:self.edge]];
+    [self popup:menu sender:sender];
+}
+- (BOOL)leaveFullscreen {
+    if (self.edge) {
+        [self setEdgeFullscreen:NO];
+        return YES;
+    }
+    if (self.standard && !self.transitioning) {
+        [self.window toggleFullScreen:nil];
+        return YES;
+    }
+    return NO;
+}
+- (void)toggleStandard:(id)sender {
+    if (self.transitioning) return;
+    if (self.edge) [self setEdgeFullscreen:NO];
+    [self.window toggleFullScreen:nil];
+}
+- (void)toggleEdge:(id)sender {
+    if (self.transitioning) return;
+    if (self.standard) {
+        self.pendingEdge = YES;
+        [self.window toggleFullScreen:nil];
+        return;
+    }
+    [self setEdgeFullscreen:!self.edge];
+}
+- (void)setEdgeFullscreen:(BOOL)edge {
+    if (self.edge == edge) return;
+    if (edge) {
+        NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+        if (!screen) return;
+        self.priorFrame = self.window.frame;
+        self.priorStyle = self.window.styleMask;
+        self.priorBehavior = self.window.collectionBehavior;
+        self.priorPresentation = NSApp.presentationOptions;
+        self.priorMovable = self.window.isMovable;
+        self.priorShadow = self.window.hasShadow;
+        self.edge = YES;
+        self.window.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone;
+        self.window.styleMask = NSWindowStyleMaskBorderless;
+        self.window.hasShadow = NO;
+        self.window.movable = NO;
+        NSApp.presentationOptions = self.priorPresentation | NSApplicationPresentationHideMenuBar | NSApplicationPresentationHideDock;
+        [self.window setFrame:screen.frame display:YES];
+    } else {
+        self.edge = NO;
+        NSApp.presentationOptions = self.priorPresentation;
+        self.window.styleMask = self.priorStyle;
+        self.window.hasShadow = self.priorShadow;
+        self.window.collectionBehavior = self.priorBehavior;
+        self.window.movable = self.priorMovable;
+        self.window.titleVisibility = NSWindowTitleHidden;
+        self.window.titlebarAppearsTransparent = YES;
+        [self.window setFrame:self.priorFrame display:YES];
+    }
+    [self layout];
+    [self applyFraming];
+    [self activity];
+}
+- (void)applicationDidChangeScreenParameters:(NSNotification *)notification {
+    if (self.edge) {
+        NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+        if (screen) [self.window setFrame:screen.frame display:YES];
+        [self applyFraming];
+    }
+}
+- (void)windowWillEnterFullScreen:(NSNotification *)notification {
+    self.transitioning = YES;
+    self.priorShadow = self.window.hasShadow;
+    self.window.hasShadow = NO;
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)notification {
+    self.transitioning = NO;
+    self.standard = YES;
+    self.window.hasShadow = NO;
+    [self layout];
+    [self activity];
+}
+- (void)windowWillExitFullScreen:(NSNotification *)notification { self.transitioning = YES; }
+- (void)windowDidExitFullScreen:(NSNotification *)notification {
+    self.transitioning = NO;
+    self.standard = NO;
+    self.window.hasShadow = self.priorShadow;
+    [self layout];
+    [self activity];
+    if (self.pendingEdge) {
+        self.pendingEdge = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self setEdgeFullscreen:YES]; });
+    }
+}
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
+    self.transitioning = NO;
+    self.standard = NO;
+    self.window.hasShadow = self.priorShadow;
+    [self layout];
+}
+- (void)windowDidFailToExitFullScreen:(NSWindow *)window {
+    self.transitioning = NO;
+    self.pendingEdge = NO;
+}
+- (void)append:(NSMenu *)menu title:(NSString *)title action:(SEL)action key:(NSString *)key
+       mods:(NSEventModifierFlags)modifiers target:(id)target {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:key];
+    if (key.length) item.keyEquivalentModifierMask = modifiers;
+    item.target = target;
+    [menu addItem:item];
+}
+- (NSMenu *)menu:(NSString *)title parent:(NSMenu *)bar {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+    [bar addItem:item];
+    item.submenu = menu;
+    return menu;
+}
+- (void)buildMenus {
+    NSMenu *bar = [[NSMenu alloc] init];
+    NSMenu *app = [self menu:@"Framecut" parent:bar];
+    NSEventModifierFlags cmd = NSEventModifierFlagCommand;
+    [self append:app title:@"About Framecut" action:@selector(orderFrontStandardAboutPanel:) key:@"" mods:0 target:NSApp];
+    [app addItem:NSMenuItem.separatorItem];
+    [self append:app title:@"Hide Framecut" action:@selector(hide:) key:@"h" mods:cmd target:NSApp];
+    [self append:app title:@"Quit Framecut" action:@selector(terminate:) key:@"q" mods:cmd target:NSApp];
+    NSMenu *file = [self menu:@"File" parent:bar];
+    [self append:file title:@"Open File…" action:@selector(openFile:) key:@"o" mods:cmd target:self];
+    [self append:file title:@"Open Link…" action:@selector(openLink:) key:@"l" mods:cmd target:self];
+    [file addItem:NSMenuItem.separatorItem];
+    [self append:file title:@"Close Window" action:@selector(performClose:) key:@"w" mods:cmd target:nil];
+    NSMenu *edit = [self menu:@"Edit" parent:bar];
+    [self append:edit title:@"Cut" action:@selector(cut:) key:@"x" mods:cmd target:nil];
+    [self append:edit title:@"Copy" action:@selector(copy:) key:@"c" mods:cmd target:nil];
+    [self append:edit title:@"Paste" action:@selector(paste:) key:@"v" mods:cmd target:nil];
+    [self append:edit title:@"Select All" action:@selector(selectAll:) key:@"a" mods:cmd target:nil];
+    NSMenu *playback = [self menu:@"Playback" parent:bar];
+    [self append:playback title:@"Play / Pause" action:@selector(togglePlay:) key:@"" mods:0 target:self];
+    [self append:playback title:@"Back 10 Seconds" action:@selector(stepBack:) key:@"" mods:0 target:self];
+    [self append:playback title:@"Forward 10 Seconds" action:@selector(stepForward:) key:@"" mods:0 target:self];
+    [self append:playback title:@"Mute / Unmute" action:@selector(toggleMute:) key:@"m" mods:cmd | NSEventModifierFlagShift target:self];
+    [playback addItem:NSMenuItem.separatorItem];
+    [self append:playback title:@"Add Subtitle File…" action:@selector(addSubtitle:) key:@"s" mods:cmd | NSEventModifierFlagShift target:self];
+    NSMenu *view = [self menu:@"View" parent:bar];
+    [self append:view title:@"Standard Fullscreen" action:@selector(toggleStandard:) key:@"f" mods:cmd | NSEventModifierFlagControl target:self];
+    [self append:view title:@"Edge-to-Edge Fullscreen" action:@selector(toggleEdge:) key:@"f" mods:cmd | NSEventModifierFlagShift target:self];
+    NSApp.mainMenu = bar;
+}
+@end
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        NSApplication *app = NSApplication.sharedApplication;
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        Player *delegate = [[Player alloc] init];
+        app.delegate = delegate;
+        [app run];
+    }
+    return 0;
+}
