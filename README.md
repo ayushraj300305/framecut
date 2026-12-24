@@ -2,10 +2,14 @@
 
 Framecut is a native macOS video player for local movies, episodes, and online media links. Its **Edge-to-Edge Fullscreen** mode uses the visible display area on both sides of the camera notch. Framecut has a Liquid Glass interface on macOS 26 and later.
 
+## Why I built it
+
+I was watching a movie on my MacBook Air and kept staring at the black strip across the top. I had the whole damn screen right there, with perfectly good pixels on either side of the notch, and fullscreen still left them unused. It felt like the upgrade pitch was supposed to be “wait for an OLED MacBook Pro.” I already paid for this screen. I just wanted to use it. So I built Framecut.
+
 ## Download and install
 
 1. Install [IINA](https://iina.io/download/) and place **IINA.app** in **Applications**. Framecut loads IINA’s installed libmpv library. IINA can stay closed while Framecut is playing.
-2. Open the [Releases page](https://github.com/ayushraj300305/framecut/releases/latest). Under **Assets**, download **Framecut-macOS-arm64.zip** for an Apple silicon Mac.
+2. Download **Framecut-v1.1.0-macOS-arm64.zip** for an Apple silicon Mac. [Latest release](https://github.com/ayushraj300305/framecut/releases/latest)
 3. Unzip the download, drag **Framecut.app** into **Applications**, then open it from Finder.
 
 The release is ad-hoc signed and has no Apple notarization. If macOS blocks it, see [Apple’s instructions for opening an app you trust](https://support.apple.com/en-us/102445). You can also build Framecut from the source below.
@@ -17,7 +21,17 @@ The release is ad-hoc signed and has no Apple notarization. If macOS blocks it, 
 - Choose the **crop icon → Crop to Aspect Ratio** for a centered crop, including **4:3**, **16:10.4**, **16:10**, **16:9**, and cinema ratios. Use **Custom Crop…** for a pixel rectangle. **Remove Crop** restores the source framing.
 - **Fit to Window** keeps the entire selected frame visible. **Fill Window** covers the viewport, detects matching dark borders when it can, and trims the picture as needed. It preserves the picture’s proportions.
 - Click or drag the timeline to seek when the source supports seeking. Press **Space** to play or pause, or use **←** and **→** to jump by 10 seconds.
+- Hover over the timeline or scrub to preview a scene and its timestamp. Thumbnails are available for seekable video sources the preview decoder can open. The timestamp still appears when a preview frame is unavailable.
+- Framecut prevents idle display sleep and idle system sleep during video playback.
 - Use the film, waveform, and captions buttons to switch video, audio, and subtitle tracks. The captions menu also accepts external subtitle files. The speed button changes playback speed.
+- Open **Audio Tracks → Audio Delay** or **Subtitles → Subtitle Delay** to adjust sync in 0.1-second steps. The subtitles menu also adjusts subtitle size and vertical position.
+- Open **Picture and Playback Settings** to adjust brightness, contrast, and saturation, or switch between VideoToolbox and software decoding. Automatic HDR uses extended dynamic range for PQ and HLG video when the display and renderer support it. **SDR (Tone Map HDR)** is also available.
+
+## How edge-to-edge fullscreen works
+
+Framecut uses an AppKit borderless window sized to the display’s full `NSScreen.frame`. It hides the menu bar and Dock while the mode is active. The app also opts out of the display safe-area compatibility mode so its video surface can reach the top edge beside the camera housing.
+
+The playback engine is **libmpv**, loaded from your installed copy of IINA or a compatible Homebrew installation. Framecut renders its frames into a `CAOpenGLLayer` that fills the window. **Fill Window** uses proportional scaling and can trim detected black bars that are encoded into the movie. Standard macOS fullscreen is available separately.
 
 ## Build from source
 

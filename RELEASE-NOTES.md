@@ -1,11 +1,17 @@
-Framecut 1.0 is the first public release of a native Mac player built for edge-to-edge playback on displays with a camera notch.
+# Framecut 1.1.0
 
-- Open local videos and direct media links.
-- Use edge-to-edge fullscreen or standard macOS fullscreen.
-- Choose a centered crop such as 16:10.4, set a custom crop, or use Fill Window to trim detected black borders.
-- Scrub the timeline and change video, audio, subtitles, volume, and playback speed.
-- Use native Liquid Glass controls on macOS 26 and later.
+I got tired of a black strip sitting across the top of movies on my MacBook Air. There are real pixels on either side of the notch, and I wanted fullscreen to use them. Framecut uses a borderless AppKit window the size of the full display and renders the movie edge to edge with libmpv.
 
-### Install on an Apple silicon Mac
+## What’s new
 
-Install IINA in Applications for the playback library. Download **Framecut-macOS-arm64.zip**, unzip it, and drag **Framecut.app** into Applications. The release is ad-hoc signed and has no Apple notarization. See the repository README for build instructions and first-launch details.
+- **Seek previews.** Hover or drag the timeline to see a thumbnail and timestamp, then release to jump to the scene.
+- **VideoToolbox and HDR.** Automatic hardware decoding now has a software-only option. Automatic HDR uses extended dynamic range for compatible video and displays, with SDR tone mapping available.
+- **Picture controls.** Adjust brightness, contrast, and saturation while watching.
+- **Audio and subtitle sync.** Shift audio and subtitles independently in ±0.1-second steps. Subtitle size and vertical position are adjustable too.
+- **Volume and sleep.** Click or drag to set volume. Framecut keeps the Mac and display awake during active video playback and releases the sleep hold when you pause or finish.
+
+## Download and install
+
+Install IINA in Applications for the libmpv playback engine. On an Apple silicon Mac, download **Framecut-v1.1.0-macOS-arm64.zip** from the assets below, unzip it, and move **Framecut.app** to Applications. If upgrading, quit the previous version first.
+
+The app is ad-hoc signed and has no Apple notarization. The [README](https://github.com/ayushraj300305/framecut#download-and-install) covers first launch, building from source, and using both fullscreen modes.

@@ -11,7 +11,14 @@
 - (double)number:(NSString *)name fallback:(double)fallback;
 - (NSString *)string:(NSString *)name;
 - (NSArray<NSDictionary *> *)tracks;
+- (NSString *)updateHDROutput:(BOOL)automatic;
 - (void)measureBlackBorders:(void (^)(double scale))completion;
 - (NSString *)errorText:(int)error;
 - (void)shutdown;
+@end
+
+@interface SeekPreview : NSObject
+- (instancetype)initWithLocation:(NSString *)location videoTrack:(NSString *)videoTrack;
+- (void)requestPercent:(double)percent completion:(void (^)(NSImage *image))completion;
+- (void)close;
 @end

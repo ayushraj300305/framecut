@@ -79,20 +79,47 @@ static void Place(NSView *view, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 - (BOOL)canBecomeMainWindow { return YES; }
 @end
 
-@interface TimelineSlider : NSSlider
+@interface PointerSlider : NSSlider
 @property (nonatomic, readonly, getter=isScrubbing) BOOL scrubbing;
+@property (nonatomic, readonly) BOOL pointerIsOverTrack;
+@property (nonatomic, copy) void (^onHover)(double fraction);
+@property (nonatomic, copy) void (^onHoverEnd)(void);
 @end
 
-@implementation TimelineSlider {
+@implementation PointerSlider {
     BOOL _scrubbing;
+    BOOL _pointerIsOverTrack;
+    NSTrackingArea *_hoverArea;
 }
 - (BOOL)isScrubbing { return _scrubbing; }
+- (BOOL)pointerIsOverTrack { return _pointerIsOverTrack; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
-- (void)updatePositionForEvent:(NSEvent *)event {
+- (double)fractionForEvent:(NSEvent *)event {
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     NSRect track = NSInsetRect(self.bounds, 8, 0);
-    CGFloat fraction = (point.x - NSMinX(track)) / fmax(1, NSWidth(track));
-    self.doubleValue = self.minValue + fmax(0, fmin(1, fraction)) * (self.maxValue - self.minValue);
+    return fmax(0, fmin(1, (point.x - NSMinX(track)) / fmax(1, NSWidth(track))));
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_hoverArea) [self removeTrackingArea:_hoverArea];
+    if (!self.onHover) return;
+    _hoverArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingInVisibleRect |
+        NSTrackingActiveInKeyWindow | NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved owner:self userInfo:nil];
+    [self addTrackingArea:_hoverArea];
+}
+- (void)mouseEntered:(NSEvent *)event { [self mouseMoved:event]; }
+- (void)mouseMoved:(NSEvent *)event {
+    _pointerIsOverTrack = YES;
+    if (!_scrubbing && self.enabled && self.onHover) self.onHover([self fractionForEvent:event]);
+}
+- (void)mouseExited:(NSEvent *)event {
+    _pointerIsOverTrack = NO;
+    if (!_scrubbing && self.onHoverEnd) self.onHoverEnd();
+}
+- (void)updatePositionForEvent:(NSEvent *)event {
+    NSPoint pointer = [self convertPoint:event.locationInWindow fromView:nil];
+    _pointerIsOverTrack = NSPointInRect(pointer, self.bounds);
+    self.doubleValue = self.minValue + [self fractionForEvent:event] * (self.maxValue - self.minValue);
     [self sendAction:self.action to:self.target];
 }
 - (void)mouseDown:(NSEvent *)event {
@@ -119,6 +146,8 @@ static const CropPreset CropPresets[] = {
     {@"1:1", 1.0}, {@"4:3", 4.0 / 3.0}, {@"3:2", 3.0 / 2.0}, {@"16:10.4", 16.0 / 10.4},
     {@"16:10", 16.0 / 10.0}, {@"16:9", 16.0 / 9.0}, {@"1.85:1", 1.85}, {@"2.35:1", 2.35}, {@"2.39:1", 2.39}
 };
+static NSString * const PictureProperties[] = {@"brightness", @"contrast", @"saturation"};
+static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturation"};
 
 @class Player;
 @interface Stage : NSView
@@ -136,9 +165,25 @@ static const CropPreset CropPresets[] = {
 @property (nonatomic, strong) NSTextField *brand, *filename, *headline, *welcomeDetail, *clock, *endTime;
 @property (nonatomic, strong) NSButton *headerOpen, *headerLink, *welcomeOpen, *welcomeLink;
 @property (nonatomic, strong) NSButton *play, *back, *forward, *mute, *video, *audio, *subs, *crop, *speed, *fullscreen;
-@property (nonatomic, strong) TimelineSlider *timeline;
-@property (nonatomic, strong) NSSlider *volume;
+@property (nonatomic, strong) NSButton *settings;
+@property (nonatomic, strong) PointerSlider *timeline, *volume;
+@property (nonatomic, strong) GlassPanel *previewCard;
+@property (nonatomic, strong) NSImageView *previewImage;
+@property (nonatomic, strong) NSTextField *previewTime;
+@property (nonatomic, strong) SeekPreview *previewReader;
+@property (nonatomic, strong) NSCache<NSNumber *, NSImage *> *previewCache;
+@property (nonatomic, copy) NSString *mediaLocation;
+@property (nonatomic, strong) NSNumber *previewWanted, *previewAttempted, *previewShown;
+@property (nonatomic) BOOL previewPending;
+@property (nonatomic) NSUInteger previewRevision;
+@property (nonatomic) double previewFraction, timelineDuration;
+@property (nonatomic, strong) NSPopover *videoSettings;
+@property (nonatomic, strong) NSPopUpButton *decoderSelection, *hdrSelection;
+@property (nonatomic, strong) NSTextField *decoderStatus, *hdrStatus;
+@property (nonatomic, strong) NSArray<NSSlider *> *pictureSliders;
+@property (nonatomic, strong) NSArray<NSTextField *> *pictureValues;
 @property (nonatomic, strong) NSTimer *poll;
+@property (nonatomic, strong) id playbackActivity;
 @property (nonatomic, copy) NSString *sourceTitle, *cropValue;
 @property (nonatomic) BOOL loaded, loading, edge, standard, transitioning, pendingEdge, live;
 @property (nonatomic) NSRect priorFrame;
@@ -238,16 +283,22 @@ static const CropPreset CropPresets[] = {
         if (primary) button.bezelColor = Accent();
     }
 }
-- (NSSlider *)slider:(double)maximum action:(SEL)action {
-    NSSlider *slider = [NSSlider sliderWithValue:0 minValue:0 maxValue:maximum target:self action:action];
+- (PointerSlider *)pointerSlider:(SEL)action {
+    PointerSlider *slider = [[PointerSlider alloc] init];
+    slider.minValue = 0;
+    slider.maxValue = 100;
+    slider.target = self;
+    slider.action = action;
     slider.controlSize = NSControlSizeSmall;
-    slider.continuous = YES;
     slider.trackFillColor = Accent();
     return slider;
 }
 - (void)applicationWillFinishLaunching:(NSNotification *)notification {
     [self buildMenus];
     self.media = [[Media alloc] init];
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"UseSoftwareDecoding"]) {
+        [self.media set:@"hwdec" value:@"no"];
+    }
     __weak Player *weakSelf = self;
     self.media.onEvent = ^(mpv_event *event) { [weakSelf consumeEvent:event]; };
 
@@ -296,11 +347,15 @@ static const CropPreset CropPresets[] = {
 }
 - (void)applicationWillTerminate:(NSNotification *)notification {
     [self.poll invalidate];
+    [self resetSeekPreview];
+    [self setPlaybackKeepsAwake:NO];
     [self.media shutdown];
 }
 - (void)windowWillClose:(NSNotification *)notification {
+    [self resetSeekPreview];
     if (self.edge) [self setEdgeFullscreen:NO];
-    if (self.loaded) [self.media set:@"pause" value:@"yes"];
+    if (self.loaded || self.loading) [self.media set:@"pause" value:@"yes"];
+    [self setPlaybackKeepsAwake:NO];
 }
 - (void)application:(NSApplication *)application openFiles:(NSArray<NSString *> *)filenames {
     NSString *path = filenames.firstObject;
@@ -365,20 +420,17 @@ static const CropPreset CropPresets[] = {
     self.endTime = Label(@"0:00", 11, NSFontWeightMedium, Ink());
     self.clock.font = self.endTime.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
     self.endTime.alignment = NSTextAlignmentRight;
-    self.timeline = [[TimelineSlider alloc] init];
-    self.timeline.minValue = 0;
-    self.timeline.maxValue = 100;
-    self.timeline.target = self;
-    self.timeline.action = @selector(seek:);
-    self.timeline.controlSize = NSControlSizeSmall;
-    self.timeline.trackFillColor = Accent();
+    self.timeline = [self pointerSlider:@selector(seek:)];
+    __weak Player *weakSelf = self;
+    self.timeline.onHover = ^(double fraction) { [weakSelf showSeekPreviewAt:fraction]; };
+    self.timeline.onHoverEnd = ^{ [weakSelf hideSeekPreview]; };
     [self.timeline setAccessibilityLabel:@"Playback position"];
     self.play = [self icon:@"play.fill" label:@"Play" action:@selector(togglePlay:)];
     self.play.contentTintColor = Accent();
     self.back = [self icon:@"gobackward.10" label:@"Back 10 seconds" action:@selector(stepBack:)];
     self.forward = [self icon:@"goforward.10" label:@"Forward 10 seconds" action:@selector(stepForward:)];
     self.mute = [self icon:@"speaker.wave.2" label:@"Mute" action:@selector(toggleMute:)];
-    self.volume = [self slider:100 action:@selector(changeVolume:)];
+    self.volume = [self pointerSlider:@selector(changeVolume:)];
     [self.volume setAccessibilityLabel:@"Volume"];
     self.video = [self icon:@"film" label:@"Video Tracks" action:@selector(videoMenu:)];
     self.audio = [self icon:@"waveform" label:@"Audio Tracks" action:@selector(audioMenu:)];
@@ -387,15 +439,32 @@ static const CropPreset CropPresets[] = {
     self.speed = [self button:@"1×" symbol:nil action:@selector(speedMenu:)];
     self.speed.toolTip = @"Playback Speed";
     [self.speed setAccessibilityLabel:@"Playback Speed"];
+    self.settings = [self icon:@"slider.horizontal.3" label:@"Picture and Playback Settings" action:@selector(showVideoSettings:)];
     self.fullscreen = [self icon:@"arrow.up.left.and.arrow.down.right" label:@"Fullscreen Options" action:@selector(fullscreenMenu:)];
     for (NSView *view in @[self.clock, self.endTime, self.timeline]) [self.timelineGlass.contents addSubview:view];
     for (NSView *view in @[self.back, self.play, self.forward]) [self.transportGlass.contents addSubview:view];
     for (NSView *view in @[self.mute, self.volume]) [self.volumeGlass.contents addSubview:view];
-    for (NSView *view in @[self.video, self.audio, self.subs, self.crop, self.speed, self.fullscreen])
+    for (NSView *view in @[self.video, self.audio, self.subs, self.crop, self.speed, self.settings, self.fullscreen])
         [self.toolsGlass.contents addSubview:view];
     for (NSView *view in @[self.timelineGlass, self.transportGlass, self.volumeGlass, self.toolsGlass])
         [self.controls addSubview:view];
     [self.stage addSubview:self.controls];
+    self.previewCard = [[GlassPanel alloc] initWithRadius:15 tint:glassTint interactive:NO];
+    self.previewCard.hidden = YES;
+    self.previewImage = [[NSImageView alloc] init];
+    self.previewImage.imageScaling = NSImageScaleProportionallyUpOrDown;
+    self.previewImage.wantsLayer = YES;
+    self.previewImage.layer.cornerRadius = 8;
+    self.previewImage.layer.masksToBounds = YES;
+    [self.previewImage setAccessibilityLabel:@"Seek preview"];
+    [self.previewCard.contents addSubview:self.previewImage];
+    self.previewTime = Label(@"", 12, NSFontWeightSemibold, Ink());
+    self.previewTime.alignment = NSTextAlignmentCenter;
+    self.previewTime.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold];
+    [self.previewCard.contents addSubview:self.previewTime];
+    [self.stage addSubview:self.previewCard];
+    self.previewCache = [[NSCache alloc] init];
+    self.previewCache.countLimit = 60;
 }
 - (void)layout {
     NSSize size = self.stage.bounds.size;
@@ -439,13 +508,15 @@ static const CropPreset CropPresets[] = {
     Place(self.volumeGlass, 140, 0, 133, 40);
     Place(self.mute, 6, 3, 34, 34);
     Place(self.volume, 40, 9, 80, 22);
-    Place(self.toolsGlass, panel - 246, 0, 246, 40);
+    Place(self.toolsGlass, panel - 285, 0, 285, 40);
     Place(self.video, 6, 3, 36, 34);
     Place(self.audio, 45, 3, 36, 34);
     Place(self.subs, 84, 3, 36, 34);
     Place(self.crop, 123, 3, 36, 34);
     Place(self.speed, 162, 3, 38, 34);
-    Place(self.fullscreen, 204, 3, 36, 34);
+    Place(self.settings, 204, 3, 36, 34);
+    Place(self.fullscreen, 243, 3, 36, 34);
+    [self layoutSeekPreview];
 }
 - (void)presentAlert:(NSAlert *)alert {
     if (self.window.visible) [alert beginSheetModalForWindow:self.window completionHandler:nil];
@@ -495,11 +566,15 @@ static const CropPreset CropPresets[] = {
         [self showError:@"Can’t start playback" detail:self.media.failure];
         return;
     }
+    [self resetSeekPreview];
+    self.mediaLocation = location;
     self.sourceTitle = title;
     self.loading = YES;
     self.loaded = NO;
     self.seekDisplayUntil = 0;
     [self resetCrop:nil];
+    [self.media set:@"audio-delay" value:@"0"];
+    [self.media set:@"sub-delay" value:@"0"];
     [self.media set:@"pause" value:@"no"];
     [self.media set:@"vid" value:@"auto"];
     [self.media set:@"aid" value:@"auto"];
@@ -514,11 +589,16 @@ static const CropPreset CropPresets[] = {
             self.loaded = YES;
             self.loading = NO;
             [self applyFraming];
+            [self refreshVideoOutput];
             [self activity];
             [self updateState];
             break;
         case MPV_EVENT_VIDEO_RECONFIG:
             if (self.loaded && self.cropPreset >= 0) [self applyCropPreset:self.cropPreset reportError:NO];
+            [self refreshVideoOutput];
+            break;
+        case MPV_EVENT_PLAYBACK_RESTART:
+            [self refreshVideoOutput];
             break;
         case MPV_EVENT_END_FILE: {
             mpv_event_end_file *end = event->data;
@@ -529,6 +609,7 @@ static const CropPreset CropPresets[] = {
     }
 }
 - (void)playbackFailed:(int)error {
+    [self resetSeekPreview];
     self.loaded = self.loading = NO;
     [self updateState];
     self.headline.stringValue = @"Couldn’t play this video";
@@ -553,9 +634,11 @@ static const CropPreset CropPresets[] = {
     NSPoint mouse = self.window.mouseLocationOutsideOfEventStream;
     BOOL nearControls = NSPointInRect([self.stage convertPoint:mouse fromView:nil],
                                       NSInsetRect(self.controls.frame, -8, -10));
-    BOOL hide = fullscreen && self.loaded && !paused && expired && !nearControls && !self.window.attachedSheet;
+    BOOL hide = fullscreen && self.loaded && !paused && expired && !nearControls &&
+        !self.window.attachedSheet && !self.videoSettings.shown;
     if (!self.controls.hidden && hide && self.window.isKeyWindow) [NSCursor setHiddenUntilMouseMoves:YES];
     self.controls.hidden = !self.loaded || hide;
+    if (self.controls.hidden) [self hideSeekPreview];
     self.header.hidden = self.edge || hide;
 }
 - (void)activity {
@@ -567,21 +650,36 @@ static NSString *TimeString(double seconds) {
     if (time >= 3600) return [NSString stringWithFormat:@"%ld:%02ld:%02ld", time / 3600, time / 60 % 60, time % 60];
     return [NSString stringWithFormat:@"%ld:%02ld", time / 60, time % 60];
 }
+- (void)setPlaybackKeepsAwake:(BOOL)keepAwake {
+    NSProcessInfo *process = NSProcessInfo.processInfo;
+    if (keepAwake && !self.playbackActivity) {
+        self.playbackActivity = [process beginActivityWithOptions:
+            NSActivityIdleDisplaySleepDisabled | NSActivityIdleSystemSleepDisabled
+            reason:@"Playing video in Framecut"];
+    } else if (!keepAwake && self.playbackActivity) {
+        [process endActivity:self.playbackActivity];
+        self.playbackActivity = nil;
+    }
+}
 - (void)tick:(NSTimer *)timer {
+    BOOL stopped = !self.loaded || [[self.media string:@"pause"] isEqualToString:@"yes"] ||
+                   [[self.media string:@"eof-reached"] isEqualToString:@"yes"];
+    BOOL hasVideo = !stopped && [self.media number:@"video-out-params/w" fallback:0] > 0;
+    [self setPlaybackKeepsAwake:hasVideo];
     if (!self.loaded || !self.window.visible) return;
     double duration = [self.media number:@"duration" fallback:0];
+    self.timelineDuration = duration;
     double position = [self.media number:@"time-pos" fallback:0];
     BOOL seekable = [[self.media string:@"seekable"] isEqualToString:@"yes"];
     self.live = duration <= 0;
     self.timeline.enabled = seekable && !self.live;
+    if (!self.timeline.enabled) [self hideSeekPreview];
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     if (fabs(position - self.seekTarget) < 0.5) self.seekDisplayUntil = 0;
     BOOL showingSeek = self.timeline.scrubbing || now < self.seekDisplayUntil;
     if (!showingSeek) self.timeline.doubleValue = duration > 0 ? 100 * position / duration : 0;
     self.clock.stringValue = TimeString(showingSeek ? duration * self.timeline.doubleValue / 100 : position);
     self.endTime.stringValue = self.live ? @"LIVE" : TimeString(duration);
-    BOOL stopped = [[self.media string:@"pause"] isEqualToString:@"yes"] ||
-                   [[self.media string:@"eof-reached"] isEqualToString:@"yes"];
     NSString *playLabel = stopped ? @"Play" : @"Pause";
     if (![self.play.toolTip isEqualToString:playLabel]) {
         self.play.image = Symbol(stopped ? @"play.fill" : @"pause.fill", playLabel, 16);
@@ -595,7 +693,10 @@ static NSString *TimeString(double seconds) {
         self.mute.toolTip = muteLabel;
         [self.mute setAccessibilityLabel:muteLabel];
     }
-    self.volume.doubleValue = [self.media number:@"volume" fallback:100];
+    if (!self.volume.scrubbing) {
+        double volume = [self.media number:@"volume" fallback:100];
+        if (self.volume.doubleValue != volume) self.volume.doubleValue = volume;
+    }
     self.speed.title = [NSString stringWithFormat:@"%g×", [self.media number:@"speed" fallback:1]];
     [self refreshVisibility];
 }
@@ -617,11 +718,113 @@ static NSString *TimeString(double seconds) {
     if (self.loaded) [self.media command:@[@"seek", @"10", @"relative+exact"]];
     [self activity];
 }
-- (void)seek:(TimelineSlider *)sender {
+- (void)layoutSeekPreview {
+    if (self.previewCard.hidden) return;
+    BOOL hasThumbnail = self.previewImage.image != nil;
+    CGFloat width = hasThumbnail ? 192 : 82;
+    NSRect track = NSInsetRect(self.timeline.bounds, 8, 0);
+    NSPoint marker = [self.timeline convertPoint:NSMakePoint(NSMinX(track) +
+        NSWidth(track) * self.previewFraction, NSMaxY(track)) toView:self.stage];
+    CGFloat left = fmax(8, fmin(marker.x - width / 2, NSWidth(self.stage.bounds) - width - 8));
+    Place(self.previewCard, left, NSMaxY(self.controls.frame) + 8, width, hasThumbnail ? 131 : 31);
+    Place(self.previewImage, 8, 27, 176, 99);
+    Place(self.previewTime, 0, 5, width, 21);
+    self.previewImage.hidden = !hasThumbnail;
+}
+- (void)showSeekPreviewAt:(double)fraction {
+    if (!self.loaded || !self.timeline.enabled || self.timelineDuration <= 0) return;
+    self.previewFraction = fraction;
+    double position = fraction * self.timelineDuration;
+    self.previewTime.stringValue = TimeString(position);
+    self.previewWanted = @((NSInteger)floor(fmin(position, fmax(0, self.timelineDuration - 0.1))));
+    NSImage *image = [self.previewCache objectForKey:self.previewWanted];
+    if (image) {
+        self.previewImage.image = image;
+        self.previewShown = self.previewWanted;
+    } else if (labs(self.previewShown.integerValue - self.previewWanted.integerValue) > 2) {
+        self.previewImage.image = nil;
+        self.previewShown = nil;
+    }
+    self.previewCard.hidden = NO;
+    [self layoutSeekPreview];
+    [self activity];
+    [self requestSeekPreview];
+}
+- (void)requestSeekPreview {
+    if (self.previewCard.hidden || self.previewPending || !self.previewWanted ||
+        !self.mediaLocation.length || [self.previewWanted isEqual:self.previewAttempted] ||
+        [self.previewCache objectForKey:self.previewWanted]) return;
+    if (!self.previewReader) {
+        NSString *track = [self.media string:@"vid"];
+        if (!track.length || [track isEqualToString:@"no"]) return;
+        self.previewReader = [[SeekPreview alloc] initWithLocation:self.mediaLocation videoTrack:track];
+    }
+    self.previewPending = YES;
+    NSUInteger revision = self.previewRevision;
+    __weak Player *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        Player *player = weakSelf;
+        if (!player || revision != player.previewRevision) return;
+        if (player.previewCard.hidden || !player.previewWanted) {
+            player.previewPending = NO;
+            return;
+        }
+        NSNumber *target = player.previewWanted;
+        player.previewAttempted = target;
+        double percent = target.doubleValue * 100 / player.timelineDuration;
+        [player.previewReader requestPercent:percent completion:^(NSImage *image) {
+            Player *current = weakSelf;
+            if (!current || revision != current.previewRevision) return;
+            current.previewPending = NO;
+            if (image) {
+                [current.previewCache setObject:image forKey:target];
+                if ([target isEqual:current.previewWanted] && !current.previewCard.hidden) {
+                    current.previewImage.image = image;
+                    current.previewShown = target;
+                    [current layoutSeekPreview];
+                }
+            }
+            [current requestSeekPreview];
+        }];
+    });
+}
+- (void)hideSeekPreview {
+    if (self.previewCard.hidden) return;
+    self.previewCard.hidden = YES;
+    self.previewWanted = nil;
+    self.previewImage.image = nil;
+    self.previewShown = nil;
+    NSUInteger revision = self.previewRevision;
+    __weak Player *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        Player *player = weakSelf;
+        if (player && revision == player.previewRevision && player.previewCard.hidden) {
+            [player closePreviewReader];
+        }
+    });
+}
+- (void)closePreviewReader {
+    self.previewRevision++;
+    [self.previewReader close];
+    self.previewReader = nil;
+    self.previewAttempted = nil;
+    self.previewPending = NO;
+}
+- (void)resetSeekPreview {
+    [self hideSeekPreview];
+    [self closePreviewReader];
+    [self.previewCache removeAllObjects];
+}
+- (void)seek:(PointerSlider *)sender {
     if (!self.loaded || !self.timeline.enabled) return;
     double duration = [self.media number:@"duration" fallback:0];
     self.seekTarget = duration * sender.doubleValue / 100.0;
     self.clock.stringValue = TimeString(self.seekTarget);
+    if (sender.scrubbing || sender.pointerIsOverTrack) {
+        [self showSeekPreviewAt:sender.doubleValue / 100.0];
+    } else {
+        [self hideSeekPreview];
+    }
     if (!sender.scrubbing) {
         self.seekDisplayUntil = NSProcessInfo.processInfo.systemUptime + 3;
         int result = [self.media command:@[@"seek", @(sender.doubleValue).stringValue, @"absolute-percent+exact"]];
@@ -634,10 +837,16 @@ static NSString *TimeString(double seconds) {
     [self activity];
 }
 - (void)changeVolume:(NSSlider *)sender {
-    [self.media set:@"volume" value:sender.stringValue];
-    if (sender.doubleValue > 0) [self.media set:@"mute" value:@"no"];
+    [self applyVolume:sender.doubleValue];
+}
+- (void)applyVolume:(double)volume {
+    double level = fmin(100, fmax(0, volume));
+    [self.media set:@"volume" value:@(level).stringValue];
+    if (level > 0 && [[self.media string:@"mute"] isEqualToString:@"yes"]) [self.media set:@"mute" value:@"no"];
+    [self activity];
 }
 - (void)surfaceClick:(NSEvent *)event {
+    [self hideSeekPreview];
     [self activity];
     if (event.clickCount == 2) [self toggleEdge:nil];
 }
@@ -656,9 +865,7 @@ static NSString *TimeString(double seconds) {
             case 124: [player stepForward:nil]; return nil;
             case 125: case 126: {
                 double delta = event.keyCode == 125 ? -5 : 5;
-                double volume = fmax(0, fmin(100, [player.media number:@"volume" fallback:100] + delta));
-                [player.media set:@"volume" value:@(volume).stringValue];
-                [player activity];
+                [player applyVolume:[player.media number:@"volume" fallback:100] + delta];
                 return nil;
             }
             default: return event;
@@ -678,6 +885,29 @@ static NSString *TimeString(double seconds) {
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(sender.bounds) + 4) inView:sender];
     [self activity];
 }
+- (NSMenuItem *)adjustmentMenu:(NSString *)title property:(NSString *)property
+                      decrease:(NSString *)decrease increase:(NSString *)increase
+                          step:(double)step reset:(double)reset minimum:(double)minimum
+                       maximum:(double)maximum unit:(NSString *)unit {
+    double value = [self.media number:property fallback:reset];
+    NSString *summary = [NSString stringWithFormat:@"%@ (%g%@)", title, round(value * 100) / 100, unit];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
+    [menu addItem:[self item:decrease action:@selector(setAdjustment:)
+                      payload:@[property, @(fmax(minimum, value - step))] on:NO]];
+    [menu addItem:[self item:increase action:@selector(setAdjustment:)
+                      payload:@[property, @(fmin(maximum, value + step))] on:NO]];
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItem:[self item:@"Reset" action:@selector(setAdjustment:) payload:@[property, @(reset)] on:NO]];
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:summary action:nil keyEquivalent:@""];
+    item.submenu = menu;
+    return item;
+}
+- (void)setAdjustment:(NSMenuItem *)item {
+    NSArray *selection = item.representedObject;
+    double value = round([selection[1] doubleValue] * 100) / 100;
+    int result = [self.media set:selection[0] value:@(value).stringValue];
+    if (result < 0) [self showError:@"Can’t apply adjustment" detail:[self.media errorText:result]];
+}
 - (void)tracksFor:(NSString *)type property:(NSString *)property sender:(NSButton *)sender {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:sender.toolTip];
     NSString *selected = [self.media string:property];
@@ -696,9 +926,23 @@ static NSString *TimeString(double seconds) {
         [menu addItem:[self item:name action:@selector(selectTrack:) payload:@[property, identifier]
                               on:[track[@"selected"] boolValue]]];
     }
-    if ([type isEqualToString:@"sub"]) {
+    if ([type isEqualToString:@"audio"]) {
+        [menu addItem:NSMenuItem.separatorItem];
+        [menu addItem:[self adjustmentMenu:@"Audio Delay" property:@"audio-delay"
+                                   decrease:@"−0.1 s (Earlier)" increase:@"+0.1 s (Later)"
+                                       step:0.1 reset:0 minimum:-100 maximum:100 unit:@" s"]];
+    } else if ([type isEqualToString:@"sub"]) {
         [menu addItem:NSMenuItem.separatorItem];
         [menu addItem:[self item:@"Add Subtitle File…" action:@selector(addSubtitle:) payload:nil on:NO]];
+        [menu addItem:[self adjustmentMenu:@"Subtitle Delay" property:@"sub-delay"
+                                   decrease:@"−0.1 s (Earlier)" increase:@"+0.1 s (Later)"
+                                       step:0.1 reset:0 minimum:-100 maximum:100 unit:@" s"]];
+        [menu addItem:[self adjustmentMenu:@"Subtitle Size" property:@"sub-scale"
+                                   decrease:@"Smaller" increase:@"Larger"
+                                       step:0.1 reset:1 minimum:0.25 maximum:4 unit:@"×"]];
+        [menu addItem:[self adjustmentMenu:@"Subtitle Position" property:@"sub-pos"
+                                   decrease:@"Move Up" increase:@"Move Down"
+                                       step:5 reset:100 minimum:0 maximum:100 unit:@"%"]];
     }
     [self popup:menu sender:sender];
 }
@@ -709,6 +953,7 @@ static NSString *TimeString(double seconds) {
     NSArray *choice = item.representedObject;
     int result = [self.media set:choice[0] value:choice[1]];
     if (result < 0) [self showError:@"Can’t select that track" detail:[self.media errorText:result]];
+    else if ([choice[0] isEqualToString:@"vid"]) [self resetSeekPreview];
 }
 - (void)addSubtitle:(id)sender {
     if (!self.loaded) return;
@@ -729,6 +974,126 @@ static NSString *TimeString(double seconds) {
     [self popup:menu sender:sender];
 }
 - (void)selectSpeed:(NSMenuItem *)item { [self.media set:@"speed" value:[item.representedObject stringValue]]; }
+
+- (void)buildVideoSettings {
+    NSViewController *controller = [[NSViewController alloc] init];
+    NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 350, 278)];
+    controller.view = content;
+    controller.preferredContentSize = content.frame.size;
+
+    NSMutableArray *sliders = [NSMutableArray array];
+    NSMutableArray *values = [NSMutableArray array];
+    for (NSInteger index = 0; index < 3; index++) {
+        CGFloat bottom = 236 - index * 36;
+        NSTextField *label = Label(PictureLabels[index], 13, NSFontWeightMedium, NSColor.labelColor);
+        Place(label, 18, bottom, 85, 21);
+        [content addSubview:label];
+        NSSlider *slider = [NSSlider sliderWithValue:0 minValue:-100 maxValue:100
+                                            target:self action:@selector(changePicture:)];
+        slider.tag = index;
+        slider.continuous = YES;
+        [slider setAccessibilityLabel:PictureLabels[index]];
+        Place(slider, 105, bottom, 185, 22);
+        [content addSubview:slider];
+        [sliders addObject:slider];
+        NSTextField *value = Label(@"0", 12, NSFontWeightMedium, NSColor.secondaryLabelColor);
+        value.alignment = NSTextAlignmentRight;
+        Place(value, 297, bottom, 35, 21);
+        [content addSubview:value];
+        [values addObject:value];
+    }
+    self.pictureSliders = sliders;
+    self.pictureValues = values;
+    NSButton *reset = [NSButton buttonWithTitle:@"Reset Picture" target:self action:@selector(resetPicture:)];
+    Place(reset, 223, 128, 112, 26);
+    [content addSubview:reset];
+
+    NSTextField *decoderLabel = Label(@"Decoding", 13, NSFontWeightMedium, NSColor.labelColor);
+    NSTextField *hdrLabel = Label(@"HDR Output", 13, NSFontWeightMedium, NSColor.labelColor);
+    Place(decoderLabel, 18, 95, 100, 22);
+    Place(hdrLabel, 18, 40, 100, 22);
+    [content addSubview:decoderLabel];
+    [content addSubview:hdrLabel];
+    self.decoderSelection = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.decoderSelection addItemsWithTitles:@[@"Automatic (VideoToolbox)", @"Software Only"]];
+    self.decoderSelection.target = self;
+    self.decoderSelection.action = @selector(changeDecoder:);
+    [self.decoderSelection setAccessibilityLabel:@"Decoding"];
+    Place(self.decoderSelection, 118, 92, 217, 29);
+    [content addSubview:self.decoderSelection];
+    self.hdrSelection = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.hdrSelection addItemsWithTitles:@[@"Automatic", @"SDR (Tone Map HDR)"]];
+    self.hdrSelection.target = self;
+    self.hdrSelection.action = @selector(changeHDR:);
+    [self.hdrSelection setAccessibilityLabel:@"HDR Output"];
+    Place(self.hdrSelection, 118, 37, 217, 29);
+    [content addSubview:self.hdrSelection];
+    self.decoderStatus = Label(@"", 11, NSFontWeightRegular, NSColor.secondaryLabelColor);
+    self.hdrStatus = Label(@"", 11, NSFontWeightRegular, NSColor.secondaryLabelColor);
+    Place(self.decoderStatus, 121, 72, 210, 18);
+    Place(self.hdrStatus, 121, 17, 210, 18);
+    [content addSubview:self.decoderStatus];
+    [content addSubview:self.hdrStatus];
+
+    self.videoSettings = [[NSPopover alloc] init];
+    self.videoSettings.behavior = NSPopoverBehaviorTransient;
+    self.videoSettings.contentViewController = controller;
+}
+- (void)showVideoSettings:(NSButton *)sender {
+    [self activity];
+    if (self.videoSettings.shown) {
+        [self.videoSettings close];
+        return;
+    }
+    if (!self.videoSettings) [self buildVideoSettings];
+    [self syncPictureControls];
+    [self refreshVideoOutput];
+    [self.videoSettings showRelativeToRect:sender.bounds ofView:sender preferredEdge:NSRectEdgeMaxY];
+}
+- (void)syncPictureControls {
+    for (NSUInteger index = 0; index < self.pictureSliders.count; index++) {
+        int value = [self.media number:PictureProperties[index] fallback:0];
+        self.pictureSliders[index].intValue = value;
+        self.pictureValues[index].stringValue = @(value).stringValue;
+    }
+}
+- (void)changePicture:(NSSlider *)sender {
+    int value = sender.intValue;
+    [self.media set:PictureProperties[sender.tag] value:@(value).stringValue];
+    self.pictureValues[sender.tag].stringValue = @(value).stringValue;
+}
+- (void)resetPicture:(id)sender {
+    for (NSUInteger index = 0; index < self.pictureSliders.count; index++) {
+        [self.media set:PictureProperties[index] value:@"0"];
+    }
+    [self syncPictureControls];
+}
+- (void)refreshVideoOutput {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    BOOL software = [defaults boolForKey:@"UseSoftwareDecoding"];
+    BOOL preferSDR = [defaults boolForKey:@"UseSDROutput"];
+    NSString *output = [self.media updateHDROutput:!preferSDR];
+    if (!self.videoSettings) return;
+    [self.decoderSelection selectItemAtIndex:software ? 1 : 0];
+    [self.hdrSelection selectItemAtIndex:preferSDR ? 1 : 0];
+    NSString *decoder = [self.media string:@"hwdec-current"];
+    self.decoderStatus.stringValue = !decoder.length ? @"Waiting for video" :
+        ([decoder isEqualToString:@"no"] ? @"Software decoding active" : @"Hardware decoding active");
+    self.hdrStatus.stringValue = output;
+}
+- (void)changeDecoder:(NSPopUpButton *)sender {
+    BOOL software = sender.indexOfSelectedItem == 1;
+    int result = [self.media set:@"hwdec" value:software ? @"no" : @"videotoolbox-copy"];
+    if (result >= 0) [NSUserDefaults.standardUserDefaults setBool:software forKey:@"UseSoftwareDecoding"];
+    [self refreshVideoOutput];
+}
+- (void)changeHDR:(NSPopUpButton *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.indexOfSelectedItem == 1 forKey:@"UseSDROutput"];
+    [self refreshVideoOutput];
+}
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+    [self refreshVideoOutput];
+}
 
 - (BOOL)fillsViewport {
     if (self.cropValue.length) {
@@ -948,6 +1313,7 @@ static NSString *TimeString(double seconds) {
     [self activity];
 }
 - (void)applicationDidChangeScreenParameters:(NSNotification *)notification {
+    [self refreshVideoOutput];
     if (self.edge) {
         NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
         if (screen) [self.window setFrame:screen.frame display:YES];
