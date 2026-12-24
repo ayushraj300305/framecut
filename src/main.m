@@ -149,6 +149,12 @@ static const CropPreset CropPresets[] = {
 static NSString * const PictureProperties[] = {@"brightness", @"contrast", @"saturation"};
 static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturation"};
 
+typedef NS_ENUM(NSUInteger, PictureReturnMode) {
+    PictureReturnWindow,
+    PictureReturnStandard,
+    PictureReturnEdge,
+};
+
 @class Player;
 @interface Stage : NSView
 @property (nonatomic, weak) Player *player;
@@ -166,17 +172,20 @@ static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturat
 @property (nonatomic, strong) NSButton *headerOpen, *headerLink, *welcomeOpen, *welcomeLink;
 @property (nonatomic, strong) NSButton *play, *back, *forward, *mute, *video, *audio, *subs, *crop, *speed, *fullscreen;
 @property (nonatomic, strong) NSButton *settings;
+@property (nonatomic, strong) NSButton *pipButton, *pipReturnButton;
+@property (nonatomic, strong) GlassPanel *pipReturnGlass;
 @property (nonatomic, strong) PointerSlider *timeline, *volume;
 @property (nonatomic, strong) GlassPanel *previewCard;
 @property (nonatomic, strong) NSImageView *previewImage;
 @property (nonatomic, strong) NSTextField *previewTime;
 @property (nonatomic, strong) SeekPreview *previewReader;
-@property (nonatomic, strong) NSCache<NSNumber *, NSImage *> *previewCache;
+@property (nonatomic, strong) NSTimer *previewTimer;
 @property (nonatomic, copy) NSString *mediaLocation;
-@property (nonatomic, strong) NSNumber *previewWanted, *previewAttempted, *previewShown;
-@property (nonatomic) BOOL previewPending;
+@property (nonatomic, strong) NSNumber *previewWanted, *previewAttempted;
+@property (nonatomic) BOOL previewPending, previewPlaying;
 @property (nonatomic) NSUInteger previewRevision;
 @property (nonatomic) double previewFraction, timelineDuration;
+@property (nonatomic) NSTimeInterval nextPreviewSeek;
 @property (nonatomic, strong) NSPopover *videoSettings;
 @property (nonatomic, strong) NSPopUpButton *decoderSelection, *hdrSelection;
 @property (nonatomic, strong) NSTextField *decoderStatus, *hdrStatus;
@@ -186,12 +195,21 @@ static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturat
 @property (nonatomic, strong) id playbackActivity;
 @property (nonatomic, copy) NSString *sourceTitle, *cropValue;
 @property (nonatomic) BOOL loaded, loading, edge, standard, transitioning, pendingEdge, live;
+@property (nonatomic) BOOL pictureInPicture, pendingPicture;
+@property (nonatomic) PictureReturnMode pictureReturnMode;
+@property (nonatomic) NSRect pictureRestoreFrame, pictureLastFrame;
+@property (nonatomic) NSSize pictureRestoreMinSize;
+@property (nonatomic) NSWindowStyleMask pictureRestoreStyle;
+@property (nonatomic) NSWindowCollectionBehavior pictureRestoreBehavior;
+@property (nonatomic) NSWindowLevel pictureRestoreLevel;
 @property (nonatomic) NSRect priorFrame;
 @property (nonatomic) NSWindowStyleMask priorStyle;
 @property (nonatomic) NSWindowCollectionBehavior priorBehavior;
 @property (nonatomic) NSApplicationPresentationOptions priorPresentation;
 @property (nonatomic) BOOL priorMovable;
 @property (nonatomic) BOOL priorShadow;
+@property (nonatomic) BOOL pointerAtFullscreenSide, sideCursorHidden;
+@property (nonatomic) CGFloat fullscreenSideInset;
 @property (nonatomic) BOOL windowFill, edgeFill;
 @property (nonatomic, strong) NSNumber *cropFillOverride;
 @property (nonatomic) NSInteger cropPreset;
@@ -201,6 +219,9 @@ static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturat
 - (void)layout;
 - (void)activity;
 - (void)surfaceClick:(NSEvent *)event;
+- (void)surfaceRightClick;
+- (void)pointerMovedInWindowAt:(NSPoint)location;
+- (void)pointerLeftStage;
 - (void)openLocation:(NSString *)location title:(NSString *)title;
 - (void)togglePlay:(id)sender;
 - (void)stepBack:(id)sender;
@@ -209,6 +230,7 @@ static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturat
 - (void)toggleEdge:(id)sender;
 - (void)toggleStandard:(id)sender;
 - (BOOL)leaveFullscreen;
+- (void)togglePictureInPicture:(id)sender;
 @end
 
 @implementation Stage
@@ -216,18 +238,21 @@ static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturat
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     for (NSTrackingArea *area in self.trackingAreas.copy) [self removeTrackingArea:area];
+    NSTrackingAreaOptions activation = self.player.pictureInPicture ? NSTrackingActiveAlways : NSTrackingActiveInKeyWindow;
     [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
         options:NSTrackingInVisibleRect | NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
-                NSTrackingActiveInKeyWindow owner:self userInfo:nil]];
+                activation owner:self userInfo:nil]];
 }
-- (void)mouseEntered:(NSEvent *)event { [self.player activity]; }
-- (void)mouseMoved:(NSEvent *)event { [self.player activity]; }
+- (void)mouseEntered:(NSEvent *)event { [self mouseMoved:event]; }
+- (void)mouseMoved:(NSEvent *)event { [self.player pointerMovedInWindowAt:event.locationInWindow]; }
+- (void)mouseExited:(NSEvent *)event { [self.player pointerLeftStage]; }
 - (NSView *)hitTest:(NSPoint)point {
     NSView *hit = [super hitTest:point];
     if ([hit isKindOfClass:NSControl.class] && ![hit isKindOfClass:NSTextField.class]) return hit;
     return hit ? self : nil;
 }
 - (void)mouseDown:(NSEvent *)event { [self.player surfaceClick:event]; }
+- (void)rightMouseDown:(NSEvent *)event { [self.player surfaceRightClick]; }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     return [sender.draggingPasteboard canReadObjectForClasses:@[NSURL.class] options:@{}] ? NSDragOperationCopy : NSDragOperationNone;
 }
@@ -347,6 +372,7 @@ static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturat
 }
 - (void)applicationWillTerminate:(NSNotification *)notification {
     [self.poll invalidate];
+    [self setSideCursorHidden:NO];
     [self resetSeekPreview];
     [self setPlaybackKeepsAwake:NO];
     [self.media shutdown];
@@ -354,8 +380,14 @@ static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturat
 - (void)windowWillClose:(NSNotification *)notification {
     [self resetSeekPreview];
     if (self.edge) [self setEdgeFullscreen:NO];
+    [self pointerLeftStage];
     if (self.loaded || self.loading) [self.media set:@"pause" value:@"yes"];
     [self setPlaybackKeepsAwake:NO];
+}
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (!self.pictureInPicture) return YES;
+    [self togglePictureInPicture:nil];
+    return NO;
 }
 - (void)application:(NSApplication *)application openFiles:(NSArray<NSString *> *)filenames {
     NSString *path = filenames.firstObject;
@@ -440,15 +472,20 @@ static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturat
     self.speed.toolTip = @"Playback Speed";
     [self.speed setAccessibilityLabel:@"Playback Speed"];
     self.settings = [self icon:@"slider.horizontal.3" label:@"Picture and Playback Settings" action:@selector(showVideoSettings:)];
+    self.pipButton = [self icon:@"pip.enter" label:@"Picture in Picture" action:@selector(togglePictureInPicture:)];
     self.fullscreen = [self icon:@"arrow.up.left.and.arrow.down.right" label:@"Fullscreen Options" action:@selector(fullscreenMenu:)];
     for (NSView *view in @[self.clock, self.endTime, self.timeline]) [self.timelineGlass.contents addSubview:view];
     for (NSView *view in @[self.back, self.play, self.forward]) [self.transportGlass.contents addSubview:view];
     for (NSView *view in @[self.mute, self.volume]) [self.volumeGlass.contents addSubview:view];
-    for (NSView *view in @[self.video, self.audio, self.subs, self.crop, self.speed, self.settings, self.fullscreen])
+    for (NSView *view in @[self.video, self.audio, self.subs, self.crop, self.speed, self.settings, self.pipButton, self.fullscreen])
         [self.toolsGlass.contents addSubview:view];
     for (NSView *view in @[self.timelineGlass, self.transportGlass, self.volumeGlass, self.toolsGlass])
         [self.controls addSubview:view];
     [self.stage addSubview:self.controls];
+    self.pipReturnGlass = [[GlassPanel alloc] initWithRadius:20 tint:glassTint interactive:YES];
+    self.pipReturnButton = [self icon:@"pip.exit" label:@"Return to Framecut" action:@selector(togglePictureInPicture:)];
+    [self.pipReturnGlass.contents addSubview:self.pipReturnButton];
+    [self.controls addSubview:self.pipReturnGlass];
     self.previewCard = [[GlassPanel alloc] initWithRadius:15 tint:glassTint interactive:NO];
     self.previewCard.hidden = YES;
     self.previewImage = [[NSImageView alloc] init];
@@ -463,14 +500,22 @@ static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturat
     self.previewTime.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold];
     [self.previewCard.contents addSubview:self.previewTime];
     [self.stage addSubview:self.previewCard];
-    self.previewCache = [[NSCache alloc] init];
-    self.previewCache.countLimit = 60;
 }
 - (void)layout {
     NSSize size = self.stage.bounds.size;
     if (size.width <= 0 || size.height <= 0) return;
     CGFloat width = size.width, height = size.height;
     Place(self.media.view, 0, 0, width, height);
+    self.pipReturnGlass.hidden = !self.pictureInPicture;
+    self.timelineGlass.hidden = self.volumeGlass.hidden = self.toolsGlass.hidden = self.pictureInPicture;
+    if (self.pictureInPicture) {
+        CGFloat panel = fmin(width - 20, 305);
+        Place(self.controls, floor((width - panel) / 2), 10, panel, 40);
+        Place(self.transportGlass, 0, 0, 130, 40);
+        Place(self.pipReturnGlass, panel - 42, 0, 42, 40);
+        Place(self.pipReturnButton, 3, 3, 36, 34);
+        return;
+    }
     Place(self.welcome, 0, 0, width, height);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -508,14 +553,15 @@ static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturat
     Place(self.volumeGlass, 140, 0, 133, 40);
     Place(self.mute, 6, 3, 34, 34);
     Place(self.volume, 40, 9, 80, 22);
-    Place(self.toolsGlass, panel - 285, 0, 285, 40);
+    Place(self.toolsGlass, panel - 324, 0, 324, 40);
     Place(self.video, 6, 3, 36, 34);
     Place(self.audio, 45, 3, 36, 34);
     Place(self.subs, 84, 3, 36, 34);
     Place(self.crop, 123, 3, 36, 34);
     Place(self.speed, 162, 3, 38, 34);
     Place(self.settings, 204, 3, 36, 34);
-    Place(self.fullscreen, 243, 3, 36, 34);
+    Place(self.pipButton, 243, 3, 36, 34);
+    Place(self.fullscreen, 282, 3, 36, 34);
     [self layoutSeekPreview];
 }
 - (void)presentAlert:(NSAlert *)alert {
@@ -610,13 +656,14 @@ static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturat
 }
 - (void)playbackFailed:(int)error {
     [self resetSeekPreview];
+    if (self.pictureInPicture) [self endPictureInPicture];
     self.loaded = self.loading = NO;
     [self updateState];
     self.headline.stringValue = @"Couldn’t play this video";
     self.welcomeDetail.stringValue = [NSString stringWithFormat:@"%@. Open another file or link.", [self.media errorText:error].capitalizedString];
 }
 - (void)updateState {
-    self.welcome.hidden = self.loaded;
+    self.welcome.hidden = self.loaded || self.pictureInPicture;
     self.headline.stringValue = self.loading ? @"Opening video…" : @"Open a video";
     self.welcomeDetail.stringValue = self.loading ? self.sourceTitle ?: @"" : @"Drop a movie here or paste a streaming link.";
     self.welcomeOpen.hidden = self.welcomeLink.hidden = self.loading;
@@ -634,16 +681,52 @@ static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturat
     NSPoint mouse = self.window.mouseLocationOutsideOfEventStream;
     BOOL nearControls = NSPointInRect([self.stage convertPoint:mouse fromView:nil],
                                       NSInsetRect(self.controls.frame, -8, -10));
-    BOOL hide = fullscreen && self.loaded && !paused && expired && !nearControls &&
-        !self.window.attachedSheet && !self.videoSettings.shown;
-    if (!self.controls.hidden && hide && self.window.isKeyWindow) [NSCursor setHiddenUntilMouseMoves:YES];
+    BOOL canHide = fullscreen && self.loaded && !self.window.attachedSheet && !self.videoSettings.shown;
+    BOOL atSide = canHide && self.window.isKeyWindow && self.pointerAtFullscreenSide;
+    BOOL autoHide = (canHide || (self.pictureInPicture && self.loaded)) && !paused && expired && !nearControls;
+    [self setSideCursorHidden:atSide];
+    BOOL hide = atSide || autoHide;
+    if (!self.controls.hidden && autoHide && !atSide && fullscreen && self.window.isKeyWindow)
+        [NSCursor setHiddenUntilMouseMoves:YES];
     self.controls.hidden = !self.loaded || hide;
     if (self.controls.hidden) [self hideSeekPreview];
-    self.header.hidden = self.edge || hide;
+    self.header.hidden = self.edge || self.pictureInPicture || hide;
 }
 - (void)activity {
     self.lastMouse = NSProcessInfo.processInfo.systemUptime;
     [self refreshVisibility];
+}
+- (void)setSideCursorHidden:(BOOL)hidden {
+    if (_sideCursorHidden == hidden) return;
+    if (hidden) {
+        [NSCursor setHiddenUntilMouseMoves:NO];
+        [NSCursor hide];
+    } else {
+        [NSCursor unhide];
+    }
+    _sideCursorHidden = hidden;
+}
+- (void)updateFullscreenSideInset {
+    NSScreen *screen = self.window.screen;
+    NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
+    CGFloat millimeters = display ? CGDisplayScreenSize(display.unsignedIntValue).width : 0;
+    self.fullscreenSideInset = millimeters > 0 ? 10 * NSWidth(screen.frame) / millimeters : 28.35;
+}
+- (void)pointerMovedInWindowAt:(NSPoint)location {
+    NSPoint pointer = [self.stage convertPoint:location fromView:nil];
+    NSRect bounds = self.stage.bounds;
+    self.pointerAtFullscreenSide = NSPointInRect(pointer, bounds) &&
+        (pointer.x - NSMinX(bounds) <= self.fullscreenSideInset ||
+         NSMaxX(bounds) - pointer.x <= self.fullscreenSideInset);
+    [self activity];
+}
+- (void)pointerLeftStage {
+    if (!self.pointerAtFullscreenSide && !self.sideCursorHidden) return;
+    self.pointerAtFullscreenSide = NO;
+    [self activity];
+}
+- (void)windowDidResignKey:(NSNotification *)notification {
+    [self pointerLeftStage];
 }
 static NSString *TimeString(double seconds) {
     NSInteger time = fmax(0, floor(seconds));
@@ -736,24 +819,26 @@ static NSString *TimeString(double seconds) {
     self.previewFraction = fraction;
     double position = fraction * self.timelineDuration;
     self.previewTime.stringValue = TimeString(position);
-    self.previewWanted = @((NSInteger)floor(fmin(position, fmax(0, self.timelineDuration - 0.1))));
-    NSImage *image = [self.previewCache objectForKey:self.previewWanted];
-    if (image) {
-        self.previewImage.image = image;
-        self.previewShown = self.previewWanted;
-    } else if (labs(self.previewShown.integerValue - self.previewWanted.integerValue) > 2) {
-        self.previewImage.image = nil;
-        self.previewShown = nil;
-    }
+    double previewPosition = fmin(position, fmax(0, self.timelineDuration - 0.1));
+    self.previewWanted = @(floor(previewPosition * 5) / 5);
     self.previewCard.hidden = NO;
     [self layoutSeekPreview];
     [self activity];
+    if (!self.previewTimer) {
+        __weak Player *weakSelf = self;
+        self.previewTimer = [NSTimer timerWithTimeInterval:1.0 / 30 repeats:YES block:^(NSTimer *timer) {
+            [weakSelf requestSeekPreview];
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:self.previewTimer forMode:NSRunLoopCommonModes];
+    }
     [self requestSeekPreview];
 }
 - (void)requestSeekPreview {
     if (self.previewCard.hidden || self.previewPending || !self.previewWanted ||
-        !self.mediaLocation.length || [self.previewWanted isEqual:self.previewAttempted] ||
-        [self.previewCache objectForKey:self.previewWanted]) return;
+        !self.mediaLocation.length || self.timelineDuration <= 0) return;
+    BOOL needsSeek = ![self.previewWanted isEqual:self.previewAttempted];
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if ((needsSeek && now < self.nextPreviewSeek) || (!needsSeek && !self.previewPlaying)) return;
     if (!self.previewReader) {
         NSString *track = [self.media string:@"vid"];
         if (!track.length || [track isEqualToString:@"no"]) return;
@@ -761,39 +846,42 @@ static NSString *TimeString(double seconds) {
     }
     self.previewPending = YES;
     NSUInteger revision = self.previewRevision;
+    NSNumber *target = self.previewWanted;
+    if (needsSeek) {
+        self.previewAttempted = target;
+        self.nextPreviewSeek = now + 0.10;
+    }
+    NSNumber *attempt = self.previewAttempted;
     __weak Player *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        Player *player = weakSelf;
-        if (!player || revision != player.previewRevision) return;
-        if (player.previewCard.hidden || !player.previewWanted) {
-            player.previewPending = NO;
-            return;
-        }
-        NSNumber *target = player.previewWanted;
-        player.previewAttempted = target;
-        double percent = target.doubleValue * 100 / player.timelineDuration;
-        [player.previewReader requestPercent:percent completion:^(NSImage *image) {
-            Player *current = weakSelf;
-            if (!current || revision != current.previewRevision) return;
-            current.previewPending = NO;
-            if (image) {
-                [current.previewCache setObject:image forKey:target];
-                if ([target isEqual:current.previewWanted] && !current.previewCard.hidden) {
-                    current.previewImage.image = image;
-                    current.previewShown = target;
-                    [current layoutSeekPreview];
-                }
-            }
-            [current requestSeekPreview];
-        }];
-    });
+    void (^display)(NSImage *) = ^(NSImage *image) {
+        Player *current = weakSelf;
+        if (!current || revision != current.previewRevision) return;
+        current.previewPending = NO;
+        if (current.previewCard.hidden || ![attempt isEqual:current.previewAttempted]) return;
+        current.previewPlaying = image != nil;
+        if (!image) return;
+        BOOL firstFrame = current.previewImage.image == nil;
+        current.previewImage.image = image;
+        if (firstFrame) [current layoutSeekPreview];
+    };
+    if (needsSeek) {
+        double percent = target.doubleValue * 100 / self.timelineDuration;
+        [self.previewReader requestPercent:percent completion:display];
+    } else {
+        [self.previewReader requestCurrentFrame:display];
+    }
 }
 - (void)hideSeekPreview {
     if (self.previewCard.hidden) return;
     self.previewCard.hidden = YES;
     self.previewWanted = nil;
     self.previewImage.image = nil;
-    self.previewShown = nil;
+    self.previewAttempted = nil;
+    self.previewPlaying = NO;
+    self.nextPreviewSeek = 0;
+    [self.previewTimer invalidate];
+    self.previewTimer = nil;
+    [self.previewReader pause];
     NSUInteger revision = self.previewRevision;
     __weak Player *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -809,11 +897,11 @@ static NSString *TimeString(double seconds) {
     self.previewReader = nil;
     self.previewAttempted = nil;
     self.previewPending = NO;
+    self.previewPlaying = NO;
 }
 - (void)resetSeekPreview {
     [self hideSeekPreview];
     [self closePreviewReader];
-    [self.previewCache removeAllObjects];
 }
 - (void)seek:(PointerSlider *)sender {
     if (!self.loaded || !self.timeline.enabled) return;
@@ -848,7 +936,17 @@ static NSString *TimeString(double seconds) {
 - (void)surfaceClick:(NSEvent *)event {
     [self hideSeekPreview];
     [self activity];
+    if (self.pictureInPicture) {
+        if (event.clickCount == 2) [self togglePictureInPicture:nil];
+        else [self.window performWindowDragWithEvent:event];
+        return;
+    }
     if (event.clickCount == 2) [self toggleEdge:nil];
+}
+- (void)surfaceRightClick {
+    if (!self.loaded) return;
+    [self hideSeekPreview];
+    [self togglePlay:nil];
 }
 - (void)installKeys {
     __weak Player *weakSelf = self;
@@ -1092,6 +1190,7 @@ static NSString *TimeString(double seconds) {
     [self refreshVideoOutput];
 }
 - (void)windowDidChangeScreen:(NSNotification *)notification {
+    [self updateFullscreenSideInset];
     [self refreshVideoOutput];
 }
 
@@ -1252,9 +1351,15 @@ static NSString *TimeString(double seconds) {
                       action:@selector(toggleStandard:) payload:nil on:self.standard]];
     [menu addItem:[self item:self.edge ? @"Exit Edge-to-Edge Fullscreen" : @"Edge-to-Edge Fullscreen"
                       action:@selector(toggleEdge:) payload:nil on:self.edge]];
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItem:[self item:@"Picture in Picture" action:@selector(togglePictureInPicture:) payload:nil on:NO]];
     [self popup:menu sender:sender];
 }
 - (BOOL)leaveFullscreen {
+    if (self.pictureInPicture) {
+        [self togglePictureInPicture:nil];
+        return YES;
+    }
     if (self.edge) {
         [self setEdgeFullscreen:NO];
         return YES;
@@ -1267,17 +1372,94 @@ static NSString *TimeString(double seconds) {
 }
 - (void)toggleStandard:(id)sender {
     if (self.transitioning) return;
+    if (self.pictureInPicture) [self endPictureInPicture];
     if (self.edge) [self setEdgeFullscreen:NO];
     [self.window toggleFullScreen:nil];
 }
 - (void)toggleEdge:(id)sender {
     if (self.transitioning) return;
+    if (self.pictureInPicture) [self endPictureInPicture];
     if (self.standard) {
         self.pendingEdge = YES;
         [self.window toggleFullScreen:nil];
         return;
     }
     [self setEdgeFullscreen:!self.edge];
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(togglePictureInPicture:))
+        return !self.transitioning && (self.loaded || self.pictureInPicture);
+    return YES;
+}
+- (void)togglePictureInPicture:(id)sender {
+    if (self.transitioning) return;
+    if (self.pictureInPicture) {
+        PictureReturnMode returnMode = self.pictureReturnMode;
+        [self endPictureInPicture];
+        if (returnMode == PictureReturnEdge) [self setEdgeFullscreen:YES];
+        else if (returnMode == PictureReturnStandard) [self.window toggleFullScreen:nil];
+        return;
+    }
+    if (!self.loaded) return;
+    self.pictureReturnMode = PictureReturnWindow;
+    if (self.standard) {
+        self.pictureReturnMode = PictureReturnStandard;
+        self.pendingPicture = YES;
+        [self.window toggleFullScreen:nil];
+        return;
+    }
+    if (self.edge) {
+        self.pictureReturnMode = PictureReturnEdge;
+        [self setEdgeFullscreen:NO];
+    }
+    [self beginPictureInPicture];
+}
+- (NSRect)pictureFrameOnScreen:(NSScreen *)screen {
+    NSRect visible = screen.visibleFrame;
+    if (!NSIsEmptyRect(self.pictureLastFrame) && NSContainsRect(visible, self.pictureLastFrame))
+        return self.pictureLastFrame;
+    double sourceWidth = [self.media number:@"dwidth" fallback:16];
+    double sourceHeight = [self.media number:@"dheight" fallback:9];
+    double aspect = fmin(3, fmax(0.5, sourceWidth / fmax(1, sourceHeight)));
+    CGFloat width = fmax(200, fmin(420, 320 * aspect));
+    CGFloat height = fmax(120, fmin(320, width / aspect));
+    return NSMakeRect(NSMaxX(visible) - width - 20, NSMinY(visible) + 20, width, height);
+}
+- (void)beginPictureInPicture {
+    NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+    if (!screen || !self.loaded || self.pictureInPicture) return;
+    [self hideSeekPreview];
+    [self.videoSettings close];
+    [self pointerLeftStage];
+    self.pictureRestoreFrame = self.window.frame;
+    self.pictureRestoreStyle = self.window.styleMask;
+    self.pictureRestoreBehavior = self.window.collectionBehavior;
+    self.pictureRestoreMinSize = self.window.minSize;
+    self.pictureRestoreLevel = self.window.level;
+    self.pictureInPicture = YES;
+    self.window.styleMask = NSWindowStyleMaskBorderless | NSWindowStyleMaskResizable;
+    self.window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorCanJoinAllApplications | NSWindowCollectionBehaviorFullScreenAuxiliary;
+    self.window.level = NSFloatingWindowLevel;
+    self.window.minSize = NSMakeSize(200, 120);
+    [self.window setFrame:[self pictureFrameOnScreen:screen] display:YES];
+    [self.stage updateTrackingAreas];
+    [self layout];
+    [self activity];
+}
+- (void)endPictureInPicture {
+    self.pictureLastFrame = self.window.frame;
+    self.pictureInPicture = NO;
+    self.window.styleMask = self.pictureRestoreStyle;
+    self.window.collectionBehavior = self.pictureRestoreBehavior;
+    self.window.level = self.pictureRestoreLevel;
+    self.window.minSize = self.pictureRestoreMinSize;
+    self.window.titleVisibility = NSWindowTitleHidden;
+    self.window.titlebarAppearsTransparent = YES;
+    [self.window setFrame:self.pictureRestoreFrame display:YES];
+    [self.stage updateTrackingAreas];
+    [self layout];
+    [self activity];
 }
 - (void)setEdgeFullscreen:(BOOL)edge {
     if (self.edge == edge) return;
@@ -1310,9 +1492,11 @@ static NSString *TimeString(double seconds) {
     }
     [self layout];
     [self applyFraming];
-    [self activity];
+    [self updateFullscreenSideInset];
+    [self pointerMovedInWindowAt:self.window.mouseLocationOutsideOfEventStream];
 }
 - (void)applicationDidChangeScreenParameters:(NSNotification *)notification {
+    [self updateFullscreenSideInset];
     [self refreshVideoOutput];
     if (self.edge) {
         NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
@@ -1330,16 +1514,23 @@ static NSString *TimeString(double seconds) {
     self.standard = YES;
     self.window.hasShadow = NO;
     [self layout];
-    [self activity];
+    [self updateFullscreenSideInset];
+    [self pointerMovedInWindowAt:self.window.mouseLocationOutsideOfEventStream];
 }
-- (void)windowWillExitFullScreen:(NSNotification *)notification { self.transitioning = YES; }
+- (void)windowWillExitFullScreen:(NSNotification *)notification {
+    self.transitioning = YES;
+    [self pointerLeftStage];
+}
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
     self.transitioning = NO;
     self.standard = NO;
     self.window.hasShadow = self.priorShadow;
     [self layout];
     [self activity];
-    if (self.pendingEdge) {
+    if (self.pendingPicture) {
+        self.pendingPicture = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self beginPictureInPicture]; });
+    } else if (self.pendingEdge) {
         self.pendingEdge = NO;
         dispatch_async(dispatch_get_main_queue(), ^{ [self setEdgeFullscreen:YES]; });
     }
@@ -1353,6 +1544,7 @@ static NSString *TimeString(double seconds) {
 - (void)windowDidFailToExitFullScreen:(NSWindow *)window {
     self.transitioning = NO;
     self.pendingEdge = NO;
+    self.pendingPicture = NO;
 }
 - (void)append:(NSMenu *)menu title:(NSString *)title action:(SEL)action key:(NSString *)key
        mods:(NSEventModifierFlags)modifiers target:(id)target {
@@ -1394,6 +1586,8 @@ static NSString *TimeString(double seconds) {
     [playback addItem:NSMenuItem.separatorItem];
     [self append:playback title:@"Add Subtitle File…" action:@selector(addSubtitle:) key:@"s" mods:cmd | NSEventModifierFlagShift target:self];
     NSMenu *view = [self menu:@"View" parent:bar];
+    [self append:view title:@"Picture in Picture" action:@selector(togglePictureInPicture:) key:@"p"
+              mods:cmd | NSEventModifierFlagShift target:self];
     [self append:view title:@"Standard Fullscreen" action:@selector(toggleStandard:) key:@"f" mods:cmd | NSEventModifierFlagControl target:self];
     [self append:view title:@"Edge-to-Edge Fullscreen" action:@selector(toggleEdge:) key:@"f" mods:cmd | NSEventModifierFlagShift target:self];
     NSApp.mainMenu = bar;

@@ -20,5 +20,7 @@
 @interface SeekPreview : NSObject
 - (instancetype)initWithLocation:(NSString *)location videoTrack:(NSString *)videoTrack;
 - (void)requestPercent:(double)percent completion:(void (^)(NSImage *image))completion;
+- (void)requestCurrentFrame:(void (^)(NSImage *image))completion;
+- (void)pause;
 - (void)close;
 @end

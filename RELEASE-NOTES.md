@@ -1,17 +1,16 @@
-# Framecut 1.1.0
+# Framecut 1.2.0
 
-I got tired of a black strip sitting across the top of movies on my MacBook Air. There are real pixels on either side of the notch, and I wanted fullscreen to use them. Framecut uses a borderless AppKit window the size of the full display and renders the movie edge to edge with libmpv.
+Fullscreen on my MacBook Air was leaving usable pixels beside the notch black. All I could think was **i paid for the whole goddamn screen**. That’s why I made Framecut. This release makes it easier to keep watching while you use your Mac.
 
 ## What’s new
 
-- **Seek previews.** Hover or drag the timeline to see a thumbnail and timestamp, then release to jump to the scene.
-- **VideoToolbox and HDR.** Automatic hardware decoding now has a software-only option. Automatic HDR uses extended dynamic range for compatible video and displays, with SDR tone mapping available.
-- **Picture controls.** Adjust brightness, contrast, and saturation while watching.
-- **Audio and subtitle sync.** Shift audio and subtitles independently in ±0.1-second steps. Subtitle size and vertical position are adjustable too.
-- **Volume and sleep.** Click or drag to set volume. Framecut keeps the Mac and display awake during active video playback and releases the sleep hold when you pause or finish.
+- **Picture in Picture.** Press **⌘⇧P** to float the current movie above other windows. Drag it to move it, or press **Esc** to return to the player. Playback continues when you switch modes.
+- **Moving seek previews.** Hover or scrub over the timeline to play a silent preview from that spot. Release the slider to seek the main video.
+- **Right-click playback.** Right-click the picture to play or pause.
+- **Fullscreen edge controls.** Move the pointer within about 1 cm of either side of the screen to hide the cursor and controls. Move inward to reveal them again.
 
 ## Download and install
 
-Install IINA in Applications for the libmpv playback engine. On an Apple silicon Mac, download **Framecut-v1.1.0-macOS-arm64.zip** from the assets below, unzip it, and move **Framecut.app** to Applications. If upgrading, quit the previous version first.
+On an Apple silicon Mac, install IINA in Applications for the libmpv playback engine. Download **Framecut-v1.2.0-macOS-arm64.zip** from the assets below, unzip it, and drag **Framecut.app** into Applications. If upgrading, quit the old copy before replacing it.
 
-The app is ad-hoc signed and has no Apple notarization. The [README](https://github.com/ayushraj300305/framecut#download-and-install) covers first launch, building from source, and using both fullscreen modes.
+The release is ad-hoc signed and has no Apple notarization. The [README](https://github.com/ayushraj300305/framecut#download-and-install) covers first launch, fullscreen, and building from source.

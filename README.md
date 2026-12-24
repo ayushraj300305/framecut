@@ -4,12 +4,12 @@ Framecut is a native macOS video player for local movies, episodes, and online m
 
 ## Why I built it
 
-I was watching a movie on my MacBook Air and kept staring at the black strip across the top. I had the whole damn screen right there, with perfectly good pixels on either side of the notch, and fullscreen still left them unused. It felt like the upgrade pitch was supposed to be “wait for an OLED MacBook Pro.” I already paid for this screen. I just wanted to use it. So I built Framecut.
+I was trying to watch a movie on my MacBook Air and fullscreen still left a black strip across the top. There are perfectly good pixels on both sides of the notch. Why am I staring at a black bar when **i paid for the whole goddamn screen**? I wanted to watch my stuff on the Mac I already own, so I built Framecut.
 
 ## Download and install
 
 1. Install [IINA](https://iina.io/download/) and place **IINA.app** in **Applications**. Framecut loads IINA’s installed libmpv library. IINA can stay closed while Framecut is playing.
-2. Download **Framecut-v1.1.0-macOS-arm64.zip** for an Apple silicon Mac. [Latest release](https://github.com/ayushraj300305/framecut/releases/latest)
+2. Download **Framecut-v1.2.0-macOS-arm64.zip** for an Apple silicon Mac. [Latest release](https://github.com/ayushraj300305/framecut/releases/latest)
 3. Unzip the download, drag **Framecut.app** into **Applications**, then open it from Finder.
 
 The release is ad-hoc signed and has no Apple notarization. If macOS blocks it, see [Apple’s instructions for opening an app you trust](https://support.apple.com/en-us/102445). You can also build Framecut from the source below.
@@ -18,10 +18,12 @@ The release is ad-hoc signed and has no Apple notarization. If macOS blocks it, 
 
 - Drop a local video onto the window or press **⌘O**. Press **⌘L** for a direct HTTP or HTTPS media link, including compatible streams. Playback depends on the source format and access requirements. DRM-protected streaming services are unsupported.
 - Press **⌘⇧F** for edge-to-edge fullscreen, **⌃⌘F** for standard macOS fullscreen, and **Esc** to exit. The physical camera housing covers the center of the top edge.
+- Press **⌘⇧P** or click the **Picture in Picture** button to keep the current movie playing in a floating window. Drag the picture to move it, or use **⎋** or **Return to Framecut** to leave Picture in Picture.
 - Choose the **crop icon → Crop to Aspect Ratio** for a centered crop, including **4:3**, **16:10.4**, **16:10**, **16:9**, and cinema ratios. Use **Custom Crop…** for a pixel rectangle. **Remove Crop** restores the source framing.
 - **Fit to Window** keeps the entire selected frame visible. **Fill Window** covers the viewport, detects matching dark borders when it can, and trims the picture as needed. It preserves the picture’s proportions.
 - Click or drag the timeline to seek when the source supports seeking. Press **Space** to play or pause, or use **←** and **→** to jump by 10 seconds.
-- Hover over the timeline or scrub to preview a scene and its timestamp. Thumbnails are available for seekable video sources the preview decoder can open. The timestamp still appears when a preview frame is unavailable.
+- Right-click the picture to play or pause. In fullscreen, move the pointer within about **1 cm** of either side to hide it and the controls. Move inward to bring them back.
+- Hover over the timeline or scrub to play a silent preview from that point. Playback continues inside the preview while you hold still. Release the slider to seek the main video. The timestamp still appears if the preview decoder can’t open the source.
 - Framecut prevents idle display sleep and idle system sleep during video playback.
 - Use the film, waveform, and captions buttons to switch video, audio, and subtitle tracks. The captions menu also accepts external subtitle files. The speed button changes playback speed.
 - Open **Audio Tracks → Audio Delay** or **Subtitles → Subtitle Delay** to adjust sync in 0.1-second steps. The subtitles menu also adjusts subtitle size and vertical position.

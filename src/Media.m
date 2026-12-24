@@ -519,6 +519,7 @@ static CGImageRef CopyPreviewImage(mpv_handle *player) {
         [self destroyPlayer];
         return NULL;
     }
+    api_mpv_set_property_string(_preview, "pause", "yes");
     double position;
     if (api_mpv_get_property(_preview, "percent-pos", MPV_FORMAT_DOUBLE, &position) >= 0 &&
         fabs(position - percent) < 0.001) return CopyPreviewImage(_preview);
@@ -534,14 +535,38 @@ static CGImageRef CopyPreviewImage(mpv_handle *player) {
     return CopyPreviewImage(_preview);
 }
 
+- (void)deliverFrame:(CGImageRef)frame completion:(void (^)(NSImage *))completion {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSImage *image = frame ? [[NSImage alloc] initWithCGImage:frame size:NSZeroSize] : nil;
+        if (frame) CGImageRelease(frame);
+        completion(image);
+    });
+}
 - (void)requestPercent:(double)percent completion:(void (^)(NSImage *))completion {
     dispatch_async(_queue, ^{
         CGImageRef frame = [self copyFrameAtPercent:percent];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSImage *image = frame ? [[NSImage alloc] initWithCGImage:frame size:NSZeroSize] : nil;
-            if (frame) CGImageRelease(frame);
-            completion(image);
-        });
+        if (frame && !atomic_load(&self->_closed)) {
+            api_mpv_set_property_string(self->_preview, "pause", "no");
+        }
+        [self deliverFrame:frame completion:completion];
+    });
+}
+
+- (void)requestCurrentFrame:(void (^)(NSImage *))completion {
+    dispatch_async(_queue, ^{
+        CGImageRef frame = NULL;
+        if (self->_preview && !atomic_load(&self->_closed)) {
+            int ended = 0;
+            api_mpv_get_property(self->_preview, "eof-reached", MPV_FORMAT_FLAG, &ended);
+            if (!ended) frame = CopyPreviewImage(self->_preview);
+        }
+        [self deliverFrame:frame completion:completion];
+    });
+}
+
+- (void)pause {
+    dispatch_async(_queue, ^{
+        if (self->_preview) api_mpv_set_property_string(self->_preview, "pause", "yes");
     });
 }
 
