@@ -9,7 +9,7 @@ I was trying to watch a movie on my MacBook Air and fullscreen still left a blac
 ## Download and install
 
 1. Install [IINA](https://iina.io/download/) and place **IINA.app** in **Applications**. Framecut loads IINA’s installed libmpv library. IINA can stay closed while Framecut is playing.
-2. Download **Framecut-v1.2.0-macOS-arm64.zip** for an Apple silicon Mac. [Latest release](https://github.com/ayushraj300305/framecut/releases/latest)
+2. Download **Framecut-v1.3.0-macOS-arm64.zip** for an Apple silicon Mac. [Latest release](https://github.com/ayushraj300305/framecut/releases/latest)
 3. Unzip the download, drag **Framecut.app** into **Applications**, then open it from Finder.
 
 The release is ad-hoc signed and has no Apple notarization. If macOS blocks it, see [Apple’s instructions for opening an app you trust](https://support.apple.com/en-us/102445). You can also build Framecut from the source below.
@@ -18,7 +18,7 @@ The release is ad-hoc signed and has no Apple notarization. If macOS blocks it, 
 
 - Drop a local video onto the window or press **⌘O**. Press **⌘L** for a direct HTTP or HTTPS media link, including compatible streams. Playback depends on the source format and access requirements. DRM-protected streaming services are unsupported.
 - Press **⌘⇧F** for edge-to-edge fullscreen, **⌃⌘F** for standard macOS fullscreen, and **Esc** to exit. The physical camera housing covers the center of the top edge.
-- Press **⌘⇧P** or click the **Picture in Picture** button to keep the current movie playing in a floating window. Drag the picture to move it, or use **⎋** or **Return to Framecut** to leave Picture in Picture.
+- Press **⌘⇧P** or click the **Picture in Picture** button to open native macOS Picture in Picture with the live video surface and active filters, native play/pause/return controls, and aspect-locked resizing. Framecut falls back to its built-in floating window if `PIP.framework` is unavailable.
 - Choose the **crop icon → Crop to Aspect Ratio** for a centered crop, including **4:3**, **16:10.4**, **16:10**, **16:9**, and cinema ratios. Use **Custom Crop…** for a pixel rectangle. **Remove Crop** restores the source framing.
 - **Fit to Window** keeps the entire selected frame visible. **Fill Window** covers the viewport, detects matching dark borders when it can, and trims the picture as needed. It preserves the picture’s proportions.
 - Click or drag the timeline to seek when the source supports seeking. Press **Space** to play or pause, or use **←** and **→** to jump by 10 seconds.
@@ -27,6 +27,8 @@ The release is ad-hoc signed and has no Apple notarization. If macOS blocks it, 
 - Framecut prevents idle display sleep and idle system sleep during video playback.
 - Use the film, waveform, and captions buttons to switch video, audio, and subtitle tracks. The captions menu also accepts external subtitle files. The speed button changes playback speed.
 - Open **Audio Tracks → Audio Delay** or **Subtitles → Subtitle Delay** to adjust sync in 0.1-second steps. The subtitles menu also adjusts subtitle size and vertical position.
+- Click the **TV icon** (or press **⌘⇧T**) to toggle real-time **Retro TV / CRT / Film shaders** — 14 presets including **80s CRT**, **90s VHS**, **2000s Flat CRT**, **Japanese Retro**, **Arcade / PVM**, **1950s B&W TV**, **Green Phosphor**, **Late-Night Anime**, **16mm Kodak Film**, **70s Grindhouse**, **Neon Synthwave**, **Amber Terminal**, **Super 8 Home Video**, and **2000s Anime TV** — with an adjustable **Intensity** slider in **Picture and Playback Settings** and **View → Retro TV Filter**. Bypassed completely when set to **Off**.
+- Launch from the command line with `--referrer`, `--sub-file`, `--title`, and a stream URL or local path for scripting and `ani-cli` integration.
 - Open **Picture and Playback Settings** to adjust brightness, contrast, and saturation, or switch between VideoToolbox and software decoding. Automatic HDR uses extended dynamic range for PQ and HLG video when the display and renderer support it. **SDR (Tone Map HDR)** is also available.
 
 ## How edge-to-edge fullscreen works

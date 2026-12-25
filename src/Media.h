@@ -1,11 +1,16 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
+#import <AVFoundation/AVFoundation.h>
 #import "mpv/client.h"
 
 @interface Media : NSObject
 @property (nonatomic, readonly) NSView *view;
 @property (nonatomic, readonly) NSString *failure;
 @property (nonatomic, copy) void (^onEvent)(mpv_event *);
+@property (nonatomic) NSInteger retroFilter;
+@property (nonatomic) double retroIntensity;
+- (void)attachPictureLayer:(AVSampleBufferDisplayLayer *)layer;
+- (void)detachPictureLayer;
 - (int)command:(NSArray<NSString *> *)arguments;
 - (int)set:(NSString *)name value:(NSString *)value;
 - (double)number:(NSString *)name fallback:(double)fallback;

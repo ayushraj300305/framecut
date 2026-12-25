@@ -9,7 +9,8 @@ mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources"
 xcrun clang -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
     -mmacosx-version-min=13.0 -Wl,-rpath,/Applications/IINA.app/Contents/Frameworks \
     -framework Cocoa -framework QuartzCore -framework OpenGL \
-    "$source_dir/main.m" "$source_dir/Media.m" -o "$app_path/Contents/MacOS/Framecut"
+    -framework AVKit -framework AVFoundation -framework CoreMedia -framework CoreVideo \
+    "$source_dir/main.m" "$source_dir/Media.m" "$source_dir/NativePicture.m" -o "$app_path/Contents/MacOS/Framecut"
 
 cp "$source_dir/Info.plist" "$app_path/Contents/"
 cp "$source_dir/Framecut.icns" "$app_path/Contents/Resources/"

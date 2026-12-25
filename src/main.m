@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #import "Media.h"
+#import "NativePicture.h"
 
 static NSColor *Color(unsigned rgb) {
     return [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0 green:((rgb >> 8) & 255) / 255.0
@@ -148,6 +149,14 @@ static const CropPreset CropPresets[] = {
 };
 static NSString * const PictureProperties[] = {@"brightness", @"contrast", @"saturation"};
 static NSString * const PictureLabels[] = {@"Brightness", @"Contrast", @"Saturation"};
+static NSString * const RetroFilterNames[] = {
+    @"Off", @"80s CRT", @"90s VHS", @"2000s Flat CRT",
+    @"Japanese Retro", @"Arcade / PVM", @"1950s B&W TV", @"Green Phosphor",
+    @"Late-Night Anime", @"16mm Kodak Film", @"70s Grindhouse",
+    @"Neon Synthwave", @"Amber Terminal", @"Super 8 Home Video",
+    @"2000s Anime TV"
+};
+static const NSInteger RetroFilterCount = 15;
 
 typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     PictureReturnWindow,
@@ -171,7 +180,7 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
 @property (nonatomic, strong) NSTextField *brand, *filename, *headline, *welcomeDetail, *clock, *endTime;
 @property (nonatomic, strong) NSButton *headerOpen, *headerLink, *welcomeOpen, *welcomeLink;
 @property (nonatomic, strong) NSButton *play, *back, *forward, *mute, *video, *audio, *subs, *crop, *speed, *fullscreen;
-@property (nonatomic, strong) NSButton *settings;
+@property (nonatomic, strong) NSButton *settings, *filterButton;
 @property (nonatomic, strong) NSButton *pipButton, *pipReturnButton;
 @property (nonatomic, strong) GlassPanel *pipReturnGlass;
 @property (nonatomic, strong) PointerSlider *timeline, *volume;
@@ -187,13 +196,16 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
 @property (nonatomic) double previewFraction, timelineDuration;
 @property (nonatomic) NSTimeInterval nextPreviewSeek;
 @property (nonatomic, strong) NSPopover *videoSettings;
-@property (nonatomic, strong) NSPopUpButton *decoderSelection, *hdrSelection;
-@property (nonatomic, strong) NSTextField *decoderStatus, *hdrStatus;
+@property (nonatomic, strong) NSPopUpButton *decoderSelection, *hdrSelection, *filterSelection;
+@property (nonatomic, strong) NSTextField *decoderStatus, *hdrStatus, *filterIntensityValue;
+@property (nonatomic, strong) NSSlider *filterIntensitySlider;
+@property (nonatomic) NSInteger lastRetroFilter;
 @property (nonatomic, strong) NSArray<NSSlider *> *pictureSliders;
 @property (nonatomic, strong) NSArray<NSTextField *> *pictureValues;
 @property (nonatomic, strong) NSTimer *poll;
 @property (nonatomic, strong) id playbackActivity;
-@property (nonatomic, copy) NSString *sourceTitle, *cropValue;
+@property (nonatomic, strong) NativePicture *nativePicture;
+@property (nonatomic, copy) NSString *sourceTitle, *cropValue, *pendingSubFile;
 @property (nonatomic) BOOL loaded, loading, edge, standard, transitioning, pendingEdge, live;
 @property (nonatomic) BOOL pictureInPicture, pendingPicture;
 @property (nonatomic) PictureReturnMode pictureReturnMode;
@@ -223,6 +235,7 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
 - (void)pointerMovedInWindowAt:(NSPoint)location;
 - (void)pointerLeftStage;
 - (void)openLocation:(NSString *)location title:(NSString *)title;
+- (void)openLocation:(NSString *)location title:(NSString *)title referrer:(NSString *)referrer subFile:(NSString *)subFile;
 - (void)togglePlay:(id)sender;
 - (void)stepBack:(id)sender;
 - (void)stepForward:(id)sender;
@@ -353,6 +366,7 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
 
     self.edgeFill = YES;
     self.cropPreset = -1;
+    self.lastRetroFilter = 1;
     [self buildWelcome];
     [self buildChrome];
     [self layout];
@@ -365,6 +379,24 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
+    NSString *cliURL = nil, *cliTitle = nil, *cliReferrer = nil, *cliSub = nil;
+    for (NSUInteger i = 1; i < args.count; i++) {
+        NSString *arg = args[i];
+        if ([arg hasPrefix:@"--referrer="]) { cliReferrer = [arg substringFromIndex:11]; }
+        else if ([arg isEqualToString:@"--referrer"] && i + 1 < args.count) { cliReferrer = args[++i]; }
+        else if ([arg hasPrefix:@"--sub-file="]) { cliSub = [arg substringFromIndex:11]; }
+        else if ([arg isEqualToString:@"--sub-file"] && i + 1 < args.count) { cliSub = args[++i]; }
+        else if ([arg hasPrefix:@"--title="]) { cliTitle = [arg substringFromIndex:8]; }
+        else if ([arg isEqualToString:@"--title"] && i + 1 < args.count) { cliTitle = args[++i]; }
+        else if (![arg hasPrefix:@"-"] && !cliURL) { cliURL = arg; }
+    }
+    if (cliURL.length) {
+        NSURL *url = [NSURL URLWithString:cliURL];
+        NSString *fallback = (url.host.length && [@[@"http", @"https"] containsObject:url.scheme.lowercaseString])
+            ? url.host : cliURL.lastPathComponent;
+        [self openLocation:cliURL title:cliTitle.length ? cliTitle : fallback referrer:cliReferrer subFile:cliSub];
+    }
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
     [self.window makeKeyAndOrderFront:nil];
@@ -374,6 +406,9 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     [self.poll invalidate];
     [self setSideCursorHidden:NO];
     [self resetSeekPreview];
+    [self.media detachPictureLayer];
+    [self.nativePicture discard];
+    self.nativePicture = nil;
     [self setPlaybackKeepsAwake:NO];
     [self.media shutdown];
 }
@@ -471,13 +506,14 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     self.speed = [self button:@"1×" symbol:nil action:@selector(speedMenu:)];
     self.speed.toolTip = @"Playback Speed";
     [self.speed setAccessibilityLabel:@"Playback Speed"];
+    self.filterButton = [self icon:@"tv" label:@"Retro TV Filter" action:@selector(retroFilterMenu:)];
     self.settings = [self icon:@"slider.horizontal.3" label:@"Picture and Playback Settings" action:@selector(showVideoSettings:)];
     self.pipButton = [self icon:@"pip.enter" label:@"Picture in Picture" action:@selector(togglePictureInPicture:)];
     self.fullscreen = [self icon:@"arrow.up.left.and.arrow.down.right" label:@"Fullscreen Options" action:@selector(fullscreenMenu:)];
     for (NSView *view in @[self.clock, self.endTime, self.timeline]) [self.timelineGlass.contents addSubview:view];
     for (NSView *view in @[self.back, self.play, self.forward]) [self.transportGlass.contents addSubview:view];
     for (NSView *view in @[self.mute, self.volume]) [self.volumeGlass.contents addSubview:view];
-    for (NSView *view in @[self.video, self.audio, self.subs, self.crop, self.speed, self.settings, self.pipButton, self.fullscreen])
+    for (NSView *view in @[self.video, self.audio, self.subs, self.crop, self.speed, self.filterButton, self.settings, self.pipButton, self.fullscreen])
         [self.toolsGlass.contents addSubview:view];
     for (NSView *view in @[self.timelineGlass, self.transportGlass, self.volumeGlass, self.toolsGlass])
         [self.controls addSubview:view];
@@ -506,6 +542,7 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     if (size.width <= 0 || size.height <= 0) return;
     CGFloat width = size.width, height = size.height;
     Place(self.media.view, 0, 0, width, height);
+    [self.nativePicture layoutSource];
     self.pipReturnGlass.hidden = !self.pictureInPicture;
     self.timelineGlass.hidden = self.volumeGlass.hidden = self.toolsGlass.hidden = self.pictureInPicture;
     if (self.pictureInPicture) {
@@ -553,15 +590,16 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     Place(self.volumeGlass, 140, 0, 133, 40);
     Place(self.mute, 6, 3, 34, 34);
     Place(self.volume, 40, 9, 80, 22);
-    Place(self.toolsGlass, panel - 324, 0, 324, 40);
+    Place(self.toolsGlass, panel - 363, 0, 363, 40);
     Place(self.video, 6, 3, 36, 34);
     Place(self.audio, 45, 3, 36, 34);
     Place(self.subs, 84, 3, 36, 34);
     Place(self.crop, 123, 3, 36, 34);
     Place(self.speed, 162, 3, 38, 34);
-    Place(self.settings, 204, 3, 36, 34);
-    Place(self.pipButton, 243, 3, 36, 34);
-    Place(self.fullscreen, 282, 3, 36, 34);
+    Place(self.filterButton, 204, 3, 36, 34);
+    Place(self.settings, 243, 3, 36, 34);
+    Place(self.pipButton, 282, 3, 36, 34);
+    Place(self.fullscreen, 321, 3, 36, 34);
     [self layoutSeekPreview];
 }
 - (void)presentAlert:(NSAlert *)alert {
@@ -607,6 +645,9 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     }];
 }
 - (void)openLocation:(NSString *)location title:(NSString *)title {
+    [self openLocation:location title:title referrer:nil subFile:nil];
+}
+- (void)openLocation:(NSString *)location title:(NSString *)title referrer:(NSString *)referrer subFile:(NSString *)subFile {
     [self.window makeKeyAndOrderFront:nil];
     if (self.media.failure) {
         [self showError:@"Can’t start playback" detail:self.media.failure];
@@ -615,12 +656,15 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     [self resetSeekPreview];
     self.mediaLocation = location;
     self.sourceTitle = title;
+    self.pendingSubFile = subFile.length ? subFile : nil;
     self.loading = YES;
     self.loaded = NO;
     self.seekDisplayUntil = 0;
     [self resetCrop:nil];
     [self.media set:@"audio-delay" value:@"0"];
     [self.media set:@"sub-delay" value:@"0"];
+    [self.media set:@"referrer" value:referrer.length ? referrer : @""];
+    [self.media set:@"force-media-title" value:title.length ? title : @""];
     [self.media set:@"pause" value:@"no"];
     [self.media set:@"vid" value:@"auto"];
     [self.media set:@"aid" value:@"auto"];
@@ -634,6 +678,11 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
         case MPV_EVENT_FILE_LOADED:
             self.loaded = YES;
             self.loading = NO;
+            if (self.pendingSubFile.length) {
+                NSString *sub = self.pendingSubFile;
+                self.pendingSubFile = nil;
+                [self.media command:@[@"sub-add", sub, @"select"]];
+            }
             [self applyFraming];
             [self refreshVideoOutput];
             [self activity];
@@ -656,6 +705,7 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
 }
 - (void)playbackFailed:(int)error {
     [self resetSeekPreview];
+    if (self.nativePicture) [self.nativePicture stop];
     if (self.pictureInPicture) [self endPictureInPicture];
     self.loaded = self.loading = NO;
     [self updateState];
@@ -780,7 +830,11 @@ static NSString *TimeString(double seconds) {
         double volume = [self.media number:@"volume" fallback:100];
         if (self.volume.doubleValue != volume) self.volume.doubleValue = volume;
     }
-    self.speed.title = [NSString stringWithFormat:@"%g×", [self.media number:@"speed" fallback:1]];
+    double speed = [self.media number:@"speed" fallback:1];
+    self.speed.title = [NSString stringWithFormat:@"%g×", speed];
+    if (self.nativePicture) {
+        [self.nativePicture updatePosition:position duration:duration paused:stopped rate:speed];
+    }
     [self refreshVisibility];
 }
 - (void)togglePlay:(id)sender {
@@ -1073,16 +1127,57 @@ static NSString *TimeString(double seconds) {
 }
 - (void)selectSpeed:(NSMenuItem *)item { [self.media set:@"speed" value:[item.representedObject stringValue]]; }
 
+- (void)applyRetroFilter:(NSInteger)filter {
+    if (filter < 0 || filter >= RetroFilterCount) return;
+    if (filter > 0) self.lastRetroFilter = filter;
+    self.media.retroFilter = filter;
+    self.filterButton.contentTintColor = filter > 0 ? Accent() : Ink();
+    if (self.filterSelection) [self.filterSelection selectItemAtIndex:filter];
+}
+- (void)applyRetroIntensity:(double)intensity {
+    double clamped = fmax(0.0, fmin(1.0, intensity));
+    self.media.retroIntensity = clamped;
+    int percent = (int)lround(clamped * 100.0);
+    if (self.filterIntensitySlider) self.filterIntensitySlider.intValue = percent;
+    if (self.filterIntensityValue) self.filterIntensityValue.stringValue = [NSString stringWithFormat:@"%d%%", percent];
+}
+- (void)selectRetroFilter:(NSMenuItem *)item { [self applyRetroFilter:[item.representedObject integerValue]]; }
+- (void)selectRetroIntensity:(NSMenuItem *)item { [self applyRetroIntensity:[item.representedObject doubleValue]]; }
+- (void)toggleRetroFilter:(id)sender {
+    if (self.media.retroFilter > 0) [self applyRetroFilter:0];
+    else [self applyRetroFilter:self.lastRetroFilter > 0 ? self.lastRetroFilter : 1];
+}
+- (void)retroFilterMenu:(NSButton *)sender {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Retro TV Filter"];
+    for (NSInteger i = 0; i < RetroFilterCount; i++) {
+        [menu addItem:[self item:RetroFilterNames[i] action:@selector(selectRetroFilter:)
+                         payload:@(i) on:self.media.retroFilter == i]];
+    }
+    [menu addItem:NSMenuItem.separatorItem];
+    NSMenu *strength = [[NSMenu alloc] initWithTitle:@"Filter Intensity"];
+    int current = (int)lround(self.media.retroIntensity * 100.0);
+    for (NSNumber *level in @[@25, @50, @75, @85, @100]) {
+        [strength addItem:[self item:[NSString stringWithFormat:@"%@%%", level] action:@selector(selectRetroIntensity:)
+                             payload:@(level.doubleValue / 100.0) on:abs(current - level.intValue) <= 2]];
+    }
+    NSMenuItem *strengthItem = [[NSMenuItem alloc] initWithTitle:@"Intensity" action:nil keyEquivalent:@""];
+    strengthItem.submenu = strength;
+    [menu addItem:strengthItem];
+    [self popup:menu sender:sender];
+}
+- (void)changeRetroFilterPopup:(NSPopUpButton *)sender { [self applyRetroFilter:sender.indexOfSelectedItem]; }
+- (void)changeRetroIntensitySlider:(NSSlider *)sender { [self applyRetroIntensity:sender.doubleValue / 100.0]; }
+
 - (void)buildVideoSettings {
     NSViewController *controller = [[NSViewController alloc] init];
-    NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 350, 278)];
+    NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 350, 354)];
     controller.view = content;
     controller.preferredContentSize = content.frame.size;
 
     NSMutableArray *sliders = [NSMutableArray array];
     NSMutableArray *values = [NSMutableArray array];
     for (NSInteger index = 0; index < 3; index++) {
-        CGFloat bottom = 236 - index * 36;
+        CGFloat bottom = 312 - index * 36;
         NSTextField *label = Label(PictureLabels[index], 13, NSFontWeightMedium, NSColor.labelColor);
         Place(label, 18, bottom, 85, 21);
         [content addSubview:label];
@@ -1103,8 +1198,32 @@ static NSString *TimeString(double seconds) {
     self.pictureSliders = sliders;
     self.pictureValues = values;
     NSButton *reset = [NSButton buttonWithTitle:@"Reset Picture" target:self action:@selector(resetPicture:)];
-    Place(reset, 223, 128, 112, 26);
+    Place(reset, 223, 204, 112, 26);
     [content addSubview:reset];
+
+    NSTextField *filterLabel = Label(@"CRT Filter", 13, NSFontWeightMedium, NSColor.labelColor);
+    Place(filterLabel, 18, 169, 95, 22);
+    [content addSubview:filterLabel];
+    self.filterSelection = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    for (NSInteger i = 0; i < RetroFilterCount; i++) [self.filterSelection addItemWithTitle:RetroFilterNames[i]];
+    self.filterSelection.target = self;
+    self.filterSelection.action = @selector(changeRetroFilterPopup:);
+    [self.filterSelection setAccessibilityLabel:@"CRT Filter"];
+    Place(self.filterSelection, 118, 166, 217, 29);
+    [content addSubview:self.filterSelection];
+    NSTextField *intensityLabel = Label(@"Intensity", 13, NSFontWeightMedium, NSColor.labelColor);
+    Place(intensityLabel, 18, 134, 85, 21);
+    [content addSubview:intensityLabel];
+    self.filterIntensitySlider = [NSSlider sliderWithValue:85 minValue:0 maxValue:100
+                                                    target:self action:@selector(changeRetroIntensitySlider:)];
+    self.filterIntensitySlider.continuous = YES;
+    [self.filterIntensitySlider setAccessibilityLabel:@"CRT Filter Intensity"];
+    Place(self.filterIntensitySlider, 105, 134, 185, 22);
+    [content addSubview:self.filterIntensitySlider];
+    self.filterIntensityValue = Label(@"85%", 12, NSFontWeightMedium, NSColor.secondaryLabelColor);
+    self.filterIntensityValue.alignment = NSTextAlignmentRight;
+    Place(self.filterIntensityValue, 292, 134, 40, 21);
+    [content addSubview:self.filterIntensityValue];
 
     NSTextField *decoderLabel = Label(@"Decoding", 13, NSFontWeightMedium, NSColor.labelColor);
     NSTextField *hdrLabel = Label(@"HDR Output", 13, NSFontWeightMedium, NSColor.labelColor);
@@ -1154,6 +1273,10 @@ static NSString *TimeString(double seconds) {
         self.pictureSliders[index].intValue = value;
         self.pictureValues[index].stringValue = @(value).stringValue;
     }
+    if (self.filterSelection) [self.filterSelection selectItemAtIndex:self.media.retroFilter];
+    int percent = (int)lround(self.media.retroIntensity * 100.0);
+    if (self.filterIntensitySlider) self.filterIntensitySlider.intValue = percent;
+    if (self.filterIntensityValue) self.filterIntensityValue.stringValue = [NSString stringWithFormat:@"%d%%", percent];
 }
 - (void)changePicture:(NSSlider *)sender {
     int value = sender.intValue;
@@ -1388,11 +1511,17 @@ static NSString *TimeString(double seconds) {
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item.action == @selector(togglePictureInPicture:))
-        return !self.transitioning && (self.loaded || self.pictureInPicture);
+        return !self.transitioning && (self.loaded || self.pictureInPicture || self.nativePicture != nil);
+    if (item.action == @selector(selectRetroFilter:) && item.representedObject)
+        item.state = ([item.representedObject integerValue] == self.media.retroFilter) ? NSControlStateValueOn : NSControlStateValueOff;
     return YES;
 }
 - (void)togglePictureInPicture:(id)sender {
     if (self.transitioning) return;
+    if (self.nativePicture) {
+        [self.nativePicture stop];
+        return;
+    }
     if (self.pictureInPicture) {
         PictureReturnMode returnMode = self.pictureReturnMode;
         [self endPictureInPicture];
@@ -1401,6 +1530,58 @@ static NSString *TimeString(double seconds) {
         return;
     }
     if (!self.loaded) return;
+    if ([AVPictureInPictureController isPictureInPictureSupported]) {
+        double vw = [self.media number:@"dwidth" fallback:0];
+        double vh = [self.media number:@"dheight" fallback:0];
+        if (vw > 0 && vh > 0) {
+            [self hideSeekPreview];
+            [self.videoSettings close];
+            NativePicture *native = [[NativePicture alloc] initWithSurface:self.media.view videoSize:CGSizeMake(vw, vh)];
+            if (native) {
+                self.nativePicture = native;
+                __weak Player *weakSelf = self;
+                native.onRestore = ^{
+                    Player *strong = weakSelf;
+                    if (!strong) return;
+                    [strong.window makeKeyAndOrderFront:nil];
+                    [NSApp activateIgnoringOtherApps:YES];
+                };
+                native.onFinished = ^(NSString *error) {
+                    Player *strong = weakSelf;
+                    if (!strong) return;
+                    [strong.media detachPictureLayer];
+                    strong.nativePicture = nil;
+                    if (error.length) {
+                        [strong showError:@"Picture in Picture stopped" detail:error];
+                    }
+                    [strong activity];
+                };
+                native.onSetPlaying = ^(BOOL playing) {
+                    Player *strong = weakSelf;
+                    if (!strong) return;
+                    [strong.media set:@"pause" value:playing ? @"no" : @"yes"];
+                    [strong tick:nil];
+                };
+                native.onSkip = ^(double seconds, void (^completion)(void)) {
+                    Player *strong = weakSelf;
+                    if (!strong) {
+                        if (completion) completion();
+                        return;
+                    }
+                    [strong.media command:@[@"seek", @(seconds).stringValue, @"relative+exact"]];
+                    if (completion) completion();
+                };
+                [self.media attachPictureLayer:native.layer];
+                double pos = [self.media number:@"time-pos" fallback:0];
+                double dur = [self.media number:@"duration" fallback:0];
+                BOOL paused = [[self.media string:@"pause"] isEqualToString:@"yes"] ||
+                              [[self.media string:@"eof-reached"] isEqualToString:@"yes"];
+                double rate = [self.media number:@"speed" fallback:1];
+                [native updatePosition:pos duration:dur paused:paused rate:rate];
+                return;
+            }
+        }
+    }
     self.pictureReturnMode = PictureReturnWindow;
     if (self.standard) {
         self.pictureReturnMode = PictureReturnStandard;
@@ -1590,6 +1771,15 @@ static NSString *TimeString(double seconds) {
               mods:cmd | NSEventModifierFlagShift target:self];
     [self append:view title:@"Standard Fullscreen" action:@selector(toggleStandard:) key:@"f" mods:cmd | NSEventModifierFlagControl target:self];
     [self append:view title:@"Edge-to-Edge Fullscreen" action:@selector(toggleEdge:) key:@"f" mods:cmd | NSEventModifierFlagShift target:self];
+    [view addItem:NSMenuItem.separatorItem];
+    [self append:view title:@"Toggle Retro TV Filter" action:@selector(toggleRetroFilter:) key:@"t" mods:cmd | NSEventModifierFlagShift target:self];
+    NSMenu *retroMenu = [[NSMenu alloc] initWithTitle:@"Retro TV Filter"];
+    for (NSInteger i = 0; i < RetroFilterCount; i++) {
+        [retroMenu addItem:[self item:RetroFilterNames[i] action:@selector(selectRetroFilter:) payload:@(i) on:NO]];
+    }
+    NSMenuItem *retroItem = [[NSMenuItem alloc] initWithTitle:@"Retro TV Filter" action:nil keyEquivalent:@""];
+    retroItem.submenu = retroMenu;
+    [view addItem:retroItem];
     NSApp.mainMenu = bar;
 }
 @end

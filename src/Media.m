@@ -99,6 +99,28 @@ static double MeasureBorders(GLint framebuffer, const GLint viewport[4]) {
     atomic_bool _pending;
     int _colorDepth;
     void (^_borderMeasurement)(double);
+    NSInteger _retroFilter;
+    double _retroIntensity;
+    GLuint _fbo;
+    GLuint _fboTex;
+    GLint _fboWidth;
+    GLint _fboHeight;
+    GLuint _vao;
+    GLuint _shader;
+    GLint _uTex;
+    GLint _uResolution;
+    GLint _uTime;
+    GLint _uMode;
+    GLint _uIntensity;
+    CFTimeInterval _startTime;
+    __weak AVSampleBufferDisplayLayer *_pipLayer;
+    CVPixelBufferPoolRef _pipPool;
+    GLuint _pipFbo;
+    GLuint _pipRbo;
+    int _pipWidth;
+    int _pipHeight;
+    uint8_t *_pipScratch;
+    size_t _pipScratchSize;
 }
 - (BOOL)start:(mpv_handle *)player;
 - (void)shutdown;
@@ -106,13 +128,463 @@ static double MeasureBorders(GLint framebuffer, const GLint viewport[4]) {
 - (void)measureBlackBorders:(void (^)(double))completion;
 - (BOOL)supportsHDR;
 - (void)useHDRColorSpace:(BOOL)hdr;
+- (void)setRetroFilter:(NSInteger)filter;
+- (void)setRetroIntensity:(double)intensity;
+- (void)setPictureLayer:(AVSampleBufferDisplayLayer *)layer;
 @end
+
+static const char *RetroVertexShader =
+    "#version 150 core\n"
+    "out vec2 vUV;\n"
+    "void main() {\n"
+    "    vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n"
+    "    vUV = pos * 0.5 + 0.5;\n"
+    "    gl_Position = vec4(pos, 0.0, 1.0);\n"
+    "}\n";
+
+static const char *RetroFragmentShader =
+    "#version 150 core\n"
+    "in vec2 vUV;\n"
+    "out vec4 fragColor;\n"
+    "uniform sampler2D uTex;\n"
+    "uniform vec2 uResolution;\n"
+    "uniform float uTime;\n"
+    "uniform int uMode;\n"
+    "uniform float uIntensity;\n"
+    "float hash(vec2 p) {\n"
+    "    p = fract(p * vec2(123.34, 456.21));\n"
+    "    p += dot(p, p + 45.32);\n"
+    "    return fract(p.x * p.y);\n"
+    "}\n"
+    "vec2 barrel(vec2 uv, float amount) {\n"
+    "    vec2 c = uv * 2.0 - 1.0;\n"
+    "    float r2 = dot(c, c);\n"
+    "    c *= 1.0 + amount * r2;\n"
+    "    return c * 0.5 + 0.5;\n"
+    "}\n"
+    "float cornerMask(vec2 uv, float radius, float feather) {\n"
+    "    vec2 q = abs(uv * 2.0 - 1.0) - (1.0 - radius);\n"
+    "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;\n"
+    "    return 1.0 - smoothstep(-feather, feather, d);\n"
+    "}\n"
+    "vec3 sampleBloom(vec2 uv, vec2 texel, float spread) {\n"
+    "    vec3 acc = vec3(0.0);\n"
+    "    acc += texture(uTex, uv + vec2(-spread, 0.0) * texel).rgb;\n"
+    "    acc += texture(uTex, uv + vec2( spread, 0.0) * texel).rgb;\n"
+    "    acc += texture(uTex, uv + vec2(0.0, -spread) * texel).rgb;\n"
+    "    acc += texture(uTex, uv + vec2(0.0,  spread) * texel).rgb;\n"
+    "    acc += texture(uTex, uv + vec2(-spread, -spread) * texel * 0.7).rgb;\n"
+    "    acc += texture(uTex, uv + vec2( spread, -spread) * texel * 0.7).rgb;\n"
+    "    acc += texture(uTex, uv + vec2(-spread,  spread) * texel * 0.7).rgb;\n"
+    "    acc += texture(uTex, uv + vec2( spread,  spread) * texel * 0.7).rgb;\n"
+    "    return acc * 0.125;\n"
+    "}\n"
+    "void main() {\n"
+    "    vec3 clean = texture(uTex, vUV).rgb;\n"
+    "    float k = clamp(uIntensity, 0.0, 1.0);\n"
+    "    if (uMode == 0 || k <= 0.001) { fragColor = vec4(clean, 1.0); return; }\n"
+    "    vec2 texel = 1.0 / max(uResolution, vec2(1.0));\n"
+    "    float curve = 0.06, radius = 0.08, ca = 0.0018, scanDensity = 240.0;\n"
+    "    float scanStrength = 0.24, maskStrength = 0.14, maskScale = 3.0;\n"
+    "    float grainAmt = 0.03, vigStrength = 0.28, bloomAmt = 0.14;\n"
+    "    float flickerAmt = 0.012, gain = 1.12;\n"
+    "    if (uMode == 1) {\n"
+    "        curve = 0.10; radius = 0.11; ca = 0.0024;\n"
+    "        scanDensity = 240.0; scanStrength = 0.30; maskStrength = 0.18;\n"
+    "        grainAmt = 0.04; vigStrength = 0.38; bloomAmt = 0.18; flickerAmt = 0.018; gain = 1.18;\n"
+    "    } else if (uMode == 2) {\n"
+    "        curve = 0.05; radius = 0.07; ca = 0.0038;\n"
+    "        scanDensity = 220.0; scanStrength = 0.20; maskStrength = 0.08;\n"
+    "        grainAmt = 0.055; vigStrength = 0.26; bloomAmt = 0.22; flickerAmt = 0.022; gain = 1.10;\n"
+    "    } else if (uMode == 3) {\n"
+    "        curve = 0.018; radius = 0.028; ca = 0.0009;\n"
+    "        scanDensity = 360.0; scanStrength = 0.16; maskStrength = 0.20; maskScale = 2.0;\n"
+    "        grainAmt = 0.012; vigStrength = 0.16; bloomAmt = 0.10; flickerAmt = 0.005; gain = 1.14;\n"
+    "    } else if (uMode == 4) {\n"
+    "        curve = 0.065; radius = 0.085; ca = 0.0020;\n"
+    "        scanDensity = 270.0; scanStrength = 0.24; maskStrength = 0.16; maskScale = 2.5;\n"
+    "        grainAmt = 0.024; vigStrength = 0.24; bloomAmt = 0.28; flickerAmt = 0.010; gain = 1.16;\n"
+    "    } else if (uMode == 5) {\n"
+    "        curve = 0.045; radius = 0.06; ca = 0.0012;\n"
+    "        scanDensity = 240.0; scanStrength = 0.42; maskStrength = 0.26; maskScale = 3.0;\n"
+    "        grainAmt = 0.010; vigStrength = 0.22; bloomAmt = 0.20; flickerAmt = 0.008; gain = 1.32;\n"
+    "    } else if (uMode == 6) {\n"
+    "        curve = 0.135; radius = 0.14; ca = 0.0008;\n"
+    "        scanDensity = 200.0; scanStrength = 0.34; maskStrength = 0.06;\n"
+    "        grainAmt = 0.075; vigStrength = 0.52; bloomAmt = 0.20; flickerAmt = 0.030; gain = 1.15;\n"
+    "    } else if (uMode == 7) {\n"
+    "        curve = 0.105; radius = 0.11; ca = 0.0016;\n"
+    "        scanDensity = 260.0; scanStrength = 0.36; maskStrength = 0.12;\n"
+    "        grainAmt = 0.032; vigStrength = 0.42; bloomAmt = 0.30; flickerAmt = 0.020; gain = 1.24;\n"
+    "    } else if (uMode == 8) {\n"
+    "        curve = 0.048; radius = 0.072; ca = 0.0014;\n"
+    "        scanDensity = 290.0; scanStrength = 0.22; maskStrength = 0.11; maskScale = 2.5;\n"
+    "        grainAmt = 0.020; vigStrength = 0.30; bloomAmt = 0.34; flickerAmt = 0.008; gain = 1.15;\n"
+    "    } else if (uMode == 9) {\n"
+    "        curve = 0.0; radius = 0.02; ca = 0.0006;\n"
+    "        scanDensity = 0.0; scanStrength = 0.0; maskStrength = 0.0;\n"
+    "        grainAmt = 0.046; vigStrength = 0.28; bloomAmt = 0.24; flickerAmt = 0.012; gain = 1.06;\n"
+    "    } else if (uMode == 10) {\n"
+    "        curve = 0.0; radius = 0.03; ca = 0.0015;\n"
+    "        scanDensity = 0.0; scanStrength = 0.0; maskStrength = 0.0;\n"
+    "        grainAmt = 0.085; vigStrength = 0.50; bloomAmt = 0.18; flickerAmt = 0.026; gain = 1.08;\n"
+    "    } else if (uMode == 11) {\n"
+    "        curve = 0.068; radius = 0.085; ca = 0.0028;\n"
+    "        scanDensity = 250.0; scanStrength = 0.28; maskStrength = 0.18; maskScale = 2.8;\n"
+    "        grainAmt = 0.022; vigStrength = 0.34; bloomAmt = 0.36; flickerAmt = 0.012; gain = 1.18;\n"
+    "    } else if (uMode == 12) {\n"
+    "        curve = 0.105; radius = 0.11; ca = 0.0014;\n"
+    "        scanDensity = 260.0; scanStrength = 0.38; maskStrength = 0.12;\n"
+    "        grainAmt = 0.030; vigStrength = 0.42; bloomAmt = 0.30; flickerAmt = 0.020; gain = 1.24;\n"
+    "    } else if (uMode == 13) {\n"
+    "        curve = 0.022; radius = 0.12; ca = 0.0012;\n"
+    "        scanDensity = 0.0; scanStrength = 0.0; maskStrength = 0.0;\n"
+    "        grainAmt = 0.068; vigStrength = 0.46; bloomAmt = 0.26; flickerAmt = 0.028; gain = 1.08;\n"
+    "    } else if (uMode == 14) {\n"
+    "        curve = 0.028; radius = 0.042; ca = 0.0013;\n"
+    "        scanDensity = 320.0; scanStrength = 0.19; maskStrength = 0.17; maskScale = 2.0;\n"
+    "        grainAmt = 0.018; vigStrength = 0.20; bloomAmt = 0.26; flickerAmt = 0.007; gain = 1.15;\n"
+    "    }\n"
+    "    vec2 uv = barrel(vUV, curve * k);\n"
+    "    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {\n"
+    "        fragColor = vec4(0.0, 0.0, 0.0, 1.0); return;\n"
+    "    }\n"
+    "    float bezel = mix(1.0, cornerMask(uv, radius, 0.010), k);\n"
+    "    float tracking = 0.0;\n"
+    "    float band = 0.0;\n"
+    "    if (uMode == 2) {\n"
+    "        float jitter = (hash(vec2(floor(uv.y * 120.0), floor(uTime * 18.0))) - 0.5) * 0.0022 * k;\n"
+    "        float rollY = fract(uTime * 0.11);\n"
+    "        band = smoothstep(0.055, 0.0, abs(uv.y - rollY));\n"
+    "        tracking = jitter + band * 0.007 * sin(uTime * 42.0 + uv.y * 180.0) * k;\n"
+    "    } else if (uMode == 10 || uMode == 13) {\n"
+    "        tracking = (hash(vec2(floor(uTime * 12.0), 7.3)) - 0.5) * 0.0018 * k;\n"
+    "    }\n"
+    "    vec2 suv = clamp(vec2(uv.x + tracking, uv.y), 0.0, 1.0);\n"
+    "    vec2 fromCenter = suv - 0.5;\n"
+    "    vec2 caShift = fromCenter * (ca * 2.4 * k) + vec2(ca * 0.5 * k, 0.0);\n"
+    "    vec3 col;\n"
+    "    col.r = texture(uTex, clamp(suv + caShift, 0.0, 1.0)).r;\n"
+    "    col.g = texture(uTex, suv).g;\n"
+    "    col.b = texture(uTex, clamp(suv - caShift, 0.0, 1.0)).b;\n"
+    "    if (uMode == 2) {\n"
+    "        vec3 smear = texture(uTex, clamp(suv - vec2(0.006 * k, 0.0), 0.0, 1.0)).rgb;\n"
+    "        col.r = mix(col.r, max(col.r, smear.r * 0.92), 0.45 * k);\n"
+    "        col.b = mix(col.b, smear.b, 0.35 * k);\n"
+    "    } else if (uMode == 14) {\n"
+    "        vec3 sl = texture(uTex, clamp(suv - vec2(0.0018 * k, 0.0), 0.0, 1.0)).rgb;\n"
+    "        vec3 sr = texture(uTex, clamp(suv + vec2(0.0018 * k, 0.0), 0.0, 1.0)).rgb;\n"
+    "        col.r = mix(col.r, (sl.r + sr.r) * 0.5, 0.34 * k);\n"
+    "        col.b = mix(col.b, (sl.b + sr.b) * 0.5, 0.34 * k);\n"
+    "    }\n"
+    "    vec3 bloom = sampleBloom(suv, texel, (uMode == 4 || uMode == 7 || uMode == 8 || uMode == 11 || uMode == 12) ? 4.8 : 3.0);\n"
+    "    col = mix(col, max(col, bloom * 1.06) + bloom * 0.16, bloomAmt * k);\n"
+    "    if (uMode == 1) {\n"
+    "        col = col * vec3(1.06, 1.00, 0.88) + vec3(0.020, 0.014, 0.008) * k;\n"
+    "    } else if (uMode == 2) {\n"
+    "        col = mix(col, vec3(dot(col, vec3(0.299, 0.587, 0.114))), 0.14 * k);\n"
+    "        col = col * vec3(1.03, 0.98, 1.02) + vec3(0.028, 0.018, 0.030) * k;\n"
+    "    } else if (uMode == 3) {\n"
+    "        col = pow(max(col, vec3(0.0)), vec3(1.05));\n"
+    "        col = col * vec3(0.97, 1.00, 1.05);\n"
+    "    } else if (uMode == 4) {\n"
+    "        float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "        col = mix(vec3(lum), col, 1.0 + 0.22 * k);\n"
+    "        col = col * vec3(1.08, 0.99, 1.04) + vec3(0.008, 0.012, 0.024) * k;\n"
+    "    } else if (uMode == 5) {\n"
+    "        float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "        col = mix(vec3(lum), col, 1.0 + 0.30 * k);\n"
+    "        col = pow(max(col, vec3(0.0)), vec3(1.08));\n"
+    "    } else if (uMode == 6) {\n"
+    "        float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "        lum = clamp(pow(max(lum, 0.0), 0.95) * 1.08 + 0.02, 0.0, 1.0);\n"
+    "        col = lum * vec3(1.04, 0.99, 0.90);\n"
+    "    } else if (uMode == 7) {\n"
+    "        float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "        lum = clamp(pow(max(lum, 0.0), 0.90) * 1.15, 0.0, 1.0);\n"
+    "        col = vec3(lum * 0.14, lum * 1.05, lum * 0.34);\n"
+    "    } else if (uMode == 8) {\n"
+    "        float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "        col = mix(vec3(lum), col, 1.0 + 0.18 * k);\n"
+    "        col = mix(col + vec3(0.014, 0.012, 0.042) * k, col * vec3(1.04, 0.98, 1.08), lum);\n"
+    "    } else if (uMode == 9) {\n"
+    "        float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "        col = mix(vec3(lum), col, 0.92);\n"
+    "        col = col * vec3(1.07, 1.01, 0.87) + vec3(0.024, 0.016, 0.008) * k;\n"
+    "        col = pow(max(col, vec3(0.0)), vec3(1.06));\n"
+    "    } else if (uMode == 10) {\n"
+    "        float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "        col = mix(vec3(lum), col, 0.86);\n"
+    "        col = pow(max(col, vec3(0.0)), vec3(1.18)) * vec3(1.10, 0.96, 0.78) + vec3(0.028, 0.018, 0.004) * k;\n"
+    "    } else if (uMode == 11) {\n"
+    "        float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "        vec3 shadows = col * vec3(0.76, 1.06, 1.24);\n"
+    "        vec3 highs = col * vec3(1.22, 0.86, 1.18);\n"
+    "        col = mix(shadows, highs, smoothstep(0.25, 0.78, lum));\n"
+    "    } else if (uMode == 12) {\n"
+    "        float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "        lum = clamp(pow(max(lum, 0.0), 0.90) * 1.15, 0.0, 1.0);\n"
+    "        col = vec3(lum * 1.10, lum * 0.68, lum * 0.14);\n"
+    "    } else if (uMode == 13) {\n"
+    "        float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "        col = mix(vec3(lum), col, 0.84);\n"
+    "        col = col * vec3(1.10, 1.00, 0.80) + vec3(0.042, 0.028, 0.012) * k;\n"
+    "    } else if (uMode == 14) {\n"
+    "        float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "        col = mix(vec3(lum), col, 1.0 + 0.16 * k);\n"
+    "        col = pow(max(col, vec3(0.0)), vec3(1.04)) * vec3(1.03, 1.00, 1.06) + vec3(0.016, 0.014, 0.022) * k;\n"
+    "    }\n"
+    "    float scan = sin(uv.y * scanDensity * 3.14159265 * 2.0);\n"
+    "    col *= 1.0 - (0.5 - 0.5 * scan) * scanStrength * k;\n"
+    "    float triad = mod(gl_FragCoord.x / maskScale, 3.0);\n"
+    "    vec3 mask = vec3(1.0);\n"
+    "    if (triad < 1.0) mask = vec3(1.0 + maskStrength, 1.0 - maskStrength * 0.6, 1.0 - maskStrength * 0.6);\n"
+    "    else if (triad < 2.0) mask = vec3(1.0 - maskStrength * 0.6, 1.0 + maskStrength, 1.0 - maskStrength * 0.6);\n"
+    "    else mask = vec3(1.0 - maskStrength * 0.6, 1.0 - maskStrength * 0.6, 1.0 + maskStrength);\n"
+    "    col *= mix(vec3(1.0), mask, k);\n"
+    "    float n = hash(gl_FragCoord.xy + vec2(fract(uTime) * 417.0, fract(uTime * 1.73) * 293.0)) - 0.5;\n"
+    "    col += n * (grainAmt + band * 0.09) * k;\n"
+    "    col *= (1.0 + sin(uTime * 59.0) * flickerAmt * k) * mix(1.0, gain, k);\n"
+    "    vec2 vd = uv - 0.5;\n"
+    "    col *= clamp(1.0 - dot(vd, vd) * vigStrength * 2.2 * k, 0.15, 1.0) * bezel;\n"
+    "    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);\n"
+    "}\n";
+
+static GLuint CompileShader(GLenum type, const char *source) {
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, NULL);
+    glCompileShader(shader);
+    GLint ok = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) { glDeleteShader(shader); return 0; }
+    return shader;
+}
 
 static void WakeVideo(void *context) {
     [(__bridge VideoLayer *)context queueDisplay];
 }
 
 @implementation VideoLayer
+- (void)setupShader {
+    if (_shader) return;
+    GLuint vs = CompileShader(GL_VERTEX_SHADER, RetroVertexShader);
+    GLuint fs = CompileShader(GL_FRAGMENT_SHADER, RetroFragmentShader);
+    if (!vs || !fs) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        return;
+    }
+    GLuint program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    glLinkProgram(program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) { glDeleteProgram(program); return; }
+    _shader = program;
+    _uTex = glGetUniformLocation(_shader, "uTex");
+    _uResolution = glGetUniformLocation(_shader, "uResolution");
+    _uTime = glGetUniformLocation(_shader, "uTime");
+    _uMode = glGetUniformLocation(_shader, "uMode");
+    _uIntensity = glGetUniformLocation(_shader, "uIntensity");
+    glGenVertexArrays(1, &_vao);
+}
+- (BOOL)ensureFBOForWidth:(GLint)width height:(GLint)height {
+    if (_fbo && _fboWidth == width && _fboHeight == height) return YES;
+    if (_fbo) { glDeleteFramebuffers(1, &_fbo); _fbo = 0; }
+    if (_fboTex) { glDeleteTextures(1, &_fboTex); _fboTex = 0; }
+    glGenTextures(1, &_fboTex);
+    glBindTexture(GL_TEXTURE_2D, _fboTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    GLint internalFormat = (_colorDepth == 16) ? GL_RGBA16F : GL_RGBA8;
+    glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, _fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, _fboTex, 0);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        glDeleteFramebuffers(1, &_fbo); _fbo = 0;
+        glDeleteTextures(1, &_fboTex); _fboTex = 0;
+        return NO;
+    }
+    _fboWidth = width;
+    _fboHeight = height;
+    return YES;
+}
+- (void)setRetroFilter:(NSInteger)filter {
+    _retroFilter = filter;
+    [self setNeedsDisplay];
+}
+- (void)setRetroIntensity:(double)intensity {
+    _retroIntensity = fmax(0.0, fmin(1.0, intensity));
+    [self setNeedsDisplay];
+}
+- (void)setPictureLayer:(AVSampleBufferDisplayLayer *)layer {
+    _pipLayer = layer;
+    if (layer) [self setNeedsDisplay];
+}
+- (void)pushFrameToPiPFromFramebuffer:(GLint)framebuffer viewport:(const GLint[4])viewport {
+    AVSampleBufferDisplayLayer *layer = _pipLayer;
+    if (!layer) return;
+    int srcW = viewport[2], srcH = viewport[3];
+    if (srcW < 16 || srcH < 16) return;
+
+    // Cap PiP readback size while preserving exact aspect ratio (even dimensions).
+    int pipW = srcW, pipH = srcH;
+    const int maxW = 960;
+    if (pipW > maxW) {
+        pipH = MAX(16, (int)lround((double)srcH * maxW / srcW));
+        pipW = maxW;
+    }
+    pipW &= ~1;
+    pipH &= ~1;
+    if (pipW < 16 || pipH < 16) return;
+
+    if (!_pipFbo || !_pipRbo || !_pipPool || _pipWidth != pipW || _pipHeight != pipH) {
+        if (_pipFbo) { glDeleteFramebuffers(1, &_pipFbo); _pipFbo = 0; }
+        if (_pipRbo) { glDeleteRenderbuffers(1, &_pipRbo); _pipRbo = 0; }
+        if (_pipPool) { CVPixelBufferPoolRelease(_pipPool); _pipPool = NULL; }
+
+        glGenFramebuffers(1, &_pipFbo);
+        glGenRenderbuffers(1, &_pipRbo);
+        glBindRenderbuffer(GL_RENDERBUFFER, _pipRbo);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, pipW, pipH);
+        GLint prevDraw = 0;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDraw);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, _pipFbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, _pipRbo);
+        GLenum fbStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prevDraw);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        if (fbStatus != GL_FRAMEBUFFER_COMPLETE) {
+            glDeleteFramebuffers(1, &_pipFbo); _pipFbo = 0;
+            glDeleteRenderbuffers(1, &_pipRbo); _pipRbo = 0;
+            return;
+        }
+
+        NSDictionary *poolAttrs = @{
+            (id)kCVPixelBufferPoolMinimumBufferCountKey: @3
+        };
+        NSDictionary *bufAttrs = @{
+            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (id)kCVPixelBufferWidthKey: @(pipW),
+            (id)kCVPixelBufferHeightKey: @(pipH),
+            (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (id)kCVPixelBufferCGImageCompatibilityKey: @YES,
+            (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES
+        };
+        if (CVPixelBufferPoolCreate(kCFAllocatorDefault,
+                                    (__bridge CFDictionaryRef)poolAttrs,
+                                    (__bridge CFDictionaryRef)bufAttrs,
+                                    &_pipPool) != kCVReturnSuccess) {
+            _pipPool = NULL;
+            return;
+        }
+        _pipWidth = pipW;
+        _pipHeight = pipH;
+    }
+
+    size_t rowBytes = (size_t)pipW * 4;
+    size_t total = rowBytes * (size_t)pipH;
+    if (_pipScratchSize < total) {
+        free(_pipScratch);
+        _pipScratch = malloc(total);
+        _pipScratchSize = _pipScratch ? total : 0;
+    }
+    if (!_pipScratch) return;
+
+    GLint prevRead = 0, prevDraw = 0, prevPackBuf = 0;
+    GLint prevAlign = 4, prevRowLen = 0, prevSkipPix = 0, prevSkipRows = 0, prevSwap = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevRead);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDraw);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPackBuf);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlign);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &prevRowLen);
+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &prevSkipPix);
+    glGetIntegerv(GL_PACK_SKIP_ROWS, &prevSkipRows);
+    glGetIntegerv(GL_PACK_SWAP_BYTES, &prevSwap);
+
+    GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean prevColorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+    glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    // Blit into our dedicated RGBA8 renderbuffer (converts 16F -> 8-bit cleanly on GPU).
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+    glReadBuffer(framebuffer == 0 ? GL_BACK : GL_COLOR_ATTACHMENT0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, _pipFbo);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glBlitFramebuffer(viewport[0], viewport[1], viewport[0] + srcW, viewport[1] + srcH,
+                      0, 0, pipW, pipH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+    glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+    if (prevScissor) glEnable(GL_SCISSOR_TEST);
+
+    // Reset all pixel-pack state before glReadPixels so mpv state never shifts rows/columns.
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SWAP_BYTES, 0);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, _pipFbo);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glReadPixels(0, 0, pipW, pipH, GL_BGRA, GL_UNSIGNED_BYTE, _pipScratch);
+
+    glPixelStorei(GL_PACK_ALIGNMENT, prevAlign);
+    glPixelStorei(GL_PACK_ROW_LENGTH, prevRowLen);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, prevSkipPix);
+    glPixelStorei(GL_PACK_SKIP_ROWS, prevSkipRows);
+    glPixelStorei(GL_PACK_SWAP_BYTES, prevSwap);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, prevPackBuf);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, prevRead);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prevDraw);
+
+    CVPixelBufferRef pixelBuffer = NULL;
+    if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, _pipPool, &pixelBuffer) != kCVReturnSuccess || !pixelBuffer) return;
+    if (CVPixelBufferLockBaseAddress(pixelBuffer, 0) != kCVReturnSuccess) {
+        CVPixelBufferRelease(pixelBuffer);
+        return;
+    }
+    uint8_t *dst = CVPixelBufferGetBaseAddress(pixelBuffer);
+    size_t dstStride = CVPixelBufferGetBytesPerRow(pixelBuffer);
+    for (int y = 0; y < pipH; y++) {
+        const uint8_t *srcRow = _pipScratch + (size_t)(pipH - 1 - y) * rowBytes;
+        memcpy(dst + (size_t)y * dstStride, srcRow, rowBytes);
+    }
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
+
+    CMVideoFormatDescriptionRef format = NULL;
+    if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixelBuffer, &format) != noErr || !format) {
+        CVPixelBufferRelease(pixelBuffer);
+        return;
+    }
+    CMTime pts = layer.controlTimebase ? CMTimebaseGetTime(layer.controlTimebase) : CMClockGetTime(CMClockGetHostTimeClock());
+    if (!CMTIME_IS_VALID(pts)) pts = CMClockGetTime(CMClockGetHostTimeClock());
+    CMSampleTimingInfo timing = { kCMTimeInvalid, pts, kCMTimeInvalid };
+    CMSampleBufferRef sample = NULL;
+    OSStatus status = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pixelBuffer, format, &timing, &sample);
+    CFRelease(format);
+    CVPixelBufferRelease(pixelBuffer);
+    if (status != noErr || !sample) return;
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, true);
+    if (attachments && CFArrayGetCount(attachments) > 0) {
+        CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+        CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+    }
+    if (layer.status == AVQueuedSampleBufferRenderingStatusFailed) [layer flush];
+    [layer enqueueSampleBuffer:sample];
+    CFRelease(sample);
+}
 - (BOOL)start:(mpv_handle *)player {
     CGLPixelFormatAttribute highDepth[] = {
         kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
@@ -152,6 +624,8 @@ static void WakeVideo(void *context) {
     self.asynchronous = NO;
     self.needsDisplayOnBoundsChange = YES;
     self.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    _retroIntensity = 0.85;
+    _startTime = CACurrentMediaTime();
     api_mpv_render_context_set_update_callback(_render, WakeVideo, (__bridge void *)self);
     return YES;
 }
@@ -196,7 +670,17 @@ static void WakeVideo(void *context) {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     if (_render && viewport[2] > 0 && viewport[3] > 0) {
-        mpv_opengl_fbo target = {framebuffer, viewport[2], viewport[3], 0};
+        BOOL useFilter = (_retroFilter > 0 && _retroIntensity > 0.001);
+        if (useFilter) [self setupShader];
+        useFilter = useFilter && _shader != 0 && [self ensureFBOForWidth:viewport[2] height:viewport[3]];
+        GLint renderTarget = useFilter ? (GLint)_fbo : framebuffer;
+        if (useFilter) {
+            glBindFramebuffer(GL_FRAMEBUFFER, _fbo);
+            glViewport(0, 0, viewport[2], viewport[3]);
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        mpv_opengl_fbo target = {renderTarget, viewport[2], viewport[3], 0};
         int flip = 1, block = 0;
         mpv_render_param parameters[] = {
             {MPV_RENDER_PARAM_OPENGL_FBO, &target}, {MPV_RENDER_PARAM_FLIP_Y, &flip},
@@ -206,11 +690,35 @@ static void WakeVideo(void *context) {
         api_mpv_render_context_update(_render);
         int status = api_mpv_render_context_render(_render, parameters);
         if (_borderMeasurement) {
-            double scale = status >= 0 ? MeasureBorders(framebuffer, viewport) : 0;
+            double scale = status >= 0 ? MeasureBorders(renderTarget, viewport) : 0;
             void (^completion)(double) = _borderMeasurement;
             _borderMeasurement = nil;
             dispatch_async(dispatch_get_main_queue(), ^{ completion(scale); });
         }
+        if (useFilter) {
+            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+            glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_BLEND);
+            glUseProgram(_shader);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, _fboTex);
+            glUniform1i(_uTex, 0);
+            glUniform2f(_uResolution, (GLfloat)viewport[2], (GLfloat)viewport[3]);
+            glUniform1f(_uTime, (GLfloat)(CACurrentMediaTime() - _startTime));
+            glUniform1i(_uMode, (GLint)_retroFilter);
+            glUniform1f(_uIntensity, (GLfloat)_retroIntensity);
+            glBindVertexArray(_vao);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glBindVertexArray(0);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glUseProgram(0);
+        }
+    }
+    if (_pipLayer && viewport[2] > 0 && viewport[3] > 0) {
+        [self pushFrameToPiPFromFramebuffer:framebuffer viewport:viewport];
     }
     [super drawInCGLContext:context pixelFormat:format forLayerTime:time displayTime:stamp];
     CGLUnlockContext(context);
@@ -223,6 +731,15 @@ static void WakeVideo(void *context) {
     api_mpv_render_context_set_update_callback(_render, NULL, NULL);
     api_mpv_render_context_free(_render);
     _render = NULL;
+    if (_fbo) { glDeleteFramebuffers(1, &_fbo); _fbo = 0; }
+    if (_fboTex) { glDeleteTextures(1, &_fboTex); _fboTex = 0; }
+    if (_vao) { glDeleteVertexArrays(1, &_vao); _vao = 0; }
+    if (_shader) { glDeleteProgram(_shader); _shader = 0; }
+    if (_pipFbo) { glDeleteFramebuffers(1, &_pipFbo); _pipFbo = 0; }
+    if (_pipRbo) { glDeleteRenderbuffers(1, &_pipRbo); _pipRbo = 0; }
+    if (_pipPool) { CVPixelBufferPoolRelease(_pipPool); _pipPool = NULL; }
+    if (_pipScratch) { free(_pipScratch); _pipScratch = NULL; _pipScratchSize = 0; }
+    _pipLayer = nil;
     CGLSetCurrentContext(previous);
     CGLUnlockContext(_gl);
 }
@@ -319,8 +836,23 @@ static void WakeEvents(void *context) {
     }
     _surface.videoLayer = video;
     [_surface.layer addSublayer:video];
+    _retroIntensity = 0.85;
     api_mpv_set_wakeup_callback(_player, WakeEvents, (__bridge void *)self);
     return self;
+}
+- (void)setRetroFilter:(NSInteger)retroFilter {
+    _retroFilter = retroFilter;
+    [self.surface.videoLayer setRetroFilter:retroFilter];
+}
+- (void)setRetroIntensity:(double)retroIntensity {
+    _retroIntensity = fmax(0.0, fmin(1.0, retroIntensity));
+    [self.surface.videoLayer setRetroIntensity:_retroIntensity];
+}
+- (void)attachPictureLayer:(AVSampleBufferDisplayLayer *)layer {
+    [self.surface.videoLayer setPictureLayer:layer];
+}
+- (void)detachPictureLayer {
+    [self.surface.videoLayer setPictureLayer:nil];
 }
 - (NSView *)view { return self.surface; }
 - (NSString *)updateHDROutput:(BOOL)automatic {
