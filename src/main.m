@@ -25,17 +25,40 @@ static NSImage *Symbol(NSString *name, NSString *label, CGFloat size) {
             [NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightMedium]];
 }
 
-static NSView *Panel(NSColor *color, CGFloat radius) {
-    NSView *view = [[NSView alloc] init];
-    view.wantsLayer = YES;
-    view.layer.backgroundColor = color.CGColor;
-    view.layer.cornerRadius = radius;
-    return view;
-}
-
 static void Place(NSView *view, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     view.frame = NSMakeRect(x, y, fmax(0, w), fmax(0, h));
 }
+
+@interface WelcomeBackdrop : NSView
+@end
+
+@implementation WelcomeBackdrop {
+    NSImage *_photo;
+    NSGradient *_shade;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    NSURL *url = [NSBundle.mainBundle URLForResource:@"WelcomeBridge" withExtension:@"jpg"];
+    if (url) _photo = [[NSImage alloc] initWithContentsOfURL:url];
+    _shade = [[NSGradient alloc] initWithStartingColor:[Color(0x080F19) colorWithAlphaComponent:0.54]
+                                           endingColor:[Color(0x080F19) colorWithAlphaComponent:0.06]];
+    self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+    return self;
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    if (_photo) {
+        NSSize size = self.bounds.size;
+        CGFloat scale = fmax(size.width / _photo.size.width, size.height / _photo.size.height);
+        NSSize crop = NSMakeSize(size.width / scale, size.height / scale);
+        NSRect source = NSMakeRect((_photo.size.width - crop.width) / 2, (_photo.size.height - crop.height) * 0.44,
+                                   crop.width, crop.height);
+        [_photo drawInRect:self.bounds fromRect:source operation:NSCompositingOperationSourceOver fraction:1
+           respectFlipped:YES hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}];
+    }
+    [_shade drawInRect:self.bounds angle:32];
+}
+@end
 
 @interface GlassPanel : NSView
 @property (nonatomic, readonly) NSView *contents;
@@ -174,9 +197,10 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
 @property (nonatomic, strong) Stage *stage;
 @property (nonatomic, strong) Media *media;
 @property (nonatomic, strong) NSView *header, *controls, *welcome;
-@property (nonatomic, strong) GlassPanel *badge, *titleGlass, *sourceGlass, *timelineGlass,
+@property (nonatomic, strong) GlassPanel *titleGlass, *sourceGlass, *timelineGlass,
     *transportGlass, *volumeGlass, *toolsGlass;
-@property (nonatomic, strong) CAGradientLayer *backdrop;
+@property (nonatomic, strong) GlassPanel *welcomeGlass;
+@property (nonatomic, strong) CALayer *playbackFeedback;
 @property (nonatomic, strong) NSTextField *brand, *filename, *headline, *welcomeDetail, *clock, *endTime;
 @property (nonatomic, strong) NSButton *headerOpen, *headerLink, *welcomeOpen, *welcomeLink;
 @property (nonatomic, strong) NSButton *play, *back, *forward, *mute, *video, *audio, *subs, *crop, *speed, *fullscreen;
@@ -205,9 +229,10 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
 @property (nonatomic, strong) NSTimer *poll;
 @property (nonatomic, strong) id playbackActivity;
 @property (nonatomic, strong) NativePicture *nativePicture;
-@property (nonatomic, copy) NSString *sourceTitle, *cropValue, *pendingSubFile;
+@property (nonatomic, copy) NSString *sourceTitle, *cropValue, *pendingSubFile, *pendingAudioFile;
 @property (nonatomic) BOOL loaded, loading, edge, standard, transitioning, pendingEdge, live;
 @property (nonatomic) BOOL pictureInPicture, pendingPicture;
+@property (nonatomic) BOOL onScreenControlsHidden;
 @property (nonatomic) PictureReturnMode pictureReturnMode;
 @property (nonatomic) NSRect pictureRestoreFrame, pictureLastFrame;
 @property (nonatomic) NSSize pictureRestoreMinSize;
@@ -231,11 +256,12 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
 - (void)layout;
 - (void)activity;
 - (void)surfaceClick:(NSEvent *)event;
-- (void)surfaceRightClick;
+- (void)surfaceRightClick:(NSEvent *)event;
 - (void)pointerMovedInWindowAt:(NSPoint)location;
 - (void)pointerLeftStage;
 - (void)openLocation:(NSString *)location title:(NSString *)title;
-- (void)openLocation:(NSString *)location title:(NSString *)title referrer:(NSString *)referrer subFile:(NSString *)subFile;
+- (void)openLocation:(NSString *)location title:(NSString *)title referrer:(NSString *)referrer
+              origin:(NSString *)origin subFile:(NSString *)subFile audioFile:(NSString *)audioFile forceHLS:(BOOL)forceHLS;
 - (void)togglePlay:(id)sender;
 - (void)stepBack:(id)sender;
 - (void)stepForward:(id)sender;
@@ -265,7 +291,7 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     return hit ? self : nil;
 }
 - (void)mouseDown:(NSEvent *)event { [self.player surfaceClick:event]; }
-- (void)rightMouseDown:(NSEvent *)event { [self.player surfaceRightClick]; }
+- (void)rightMouseDown:(NSEvent *)event { [self.player surfaceRightClick:event]; }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     return [sender.draggingPasteboard canReadObjectForClasses:@[NSURL.class] options:@{}] ? NSDragOperationCopy : NSDragOperationNone;
 }
@@ -307,19 +333,22 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     [button setAccessibilityLabel:label];
     return button;
 }
-- (void)styleWelcomeButton:(NSButton *)button primary:(BOOL)primary {
+- (NSButton *)welcomeButton:(NSString *)title symbol:(NSString *)symbol action:(SEL)action primary:(BOOL)primary {
+    NSButton *button = [self button:title symbol:symbol action:action];
     button.showsBorderOnlyWhileMouseInside = NO;
+    button.controlSize = NSControlSizeLarge;
+    button.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
     if (@available(macOS 26.0, *)) {
         button.bezelStyle = NSBezelStyleGlass;
-        button.controlSize = NSControlSizeLarge;
         if (primary) {
-            button.bezelColor = Accent();
+            button.bezelColor = Color(0xFFD86B);
             button.tintProminence = NSTintProminenceSecondary;
         }
     } else {
         button.bezelStyle = NSBezelStyleRounded;
-        if (primary) button.bezelColor = Accent();
+        if (primary) button.bezelColor = Color(0xFFD86B);
     }
+    return button;
 }
 - (PointerSlider *)pointerSlider:(SEL)action {
     PointerSlider *slider = [[PointerSlider alloc] init];
@@ -380,11 +409,15 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
-    NSString *cliURL = nil, *cliTitle = nil, *cliReferrer = nil, *cliSub = nil;
+    NSString *cliURL = nil, *cliTitle = nil, *cliReferrer = nil, *cliSub = nil, *cliOrigin = nil, *cliAudio = nil;
+    BOOL cliForceHLS = NO;
     for (NSUInteger i = 1; i < args.count; i++) {
         NSString *arg = args[i];
         if ([arg hasPrefix:@"--referrer="]) { cliReferrer = [arg substringFromIndex:11]; }
         else if ([arg isEqualToString:@"--referrer"] && i + 1 < args.count) { cliReferrer = args[++i]; }
+        else if ([arg hasPrefix:@"--origin="]) { cliOrigin = [arg substringFromIndex:9]; }
+        else if ([arg hasPrefix:@"--audio-file="]) { cliAudio = [arg substringFromIndex:13]; }
+        else if ([arg isEqualToString:@"--force-hls"]) { cliForceHLS = YES; }
         else if ([arg hasPrefix:@"--sub-file="]) { cliSub = [arg substringFromIndex:11]; }
         else if ([arg isEqualToString:@"--sub-file"] && i + 1 < args.count) { cliSub = args[++i]; }
         else if ([arg hasPrefix:@"--title="]) { cliTitle = [arg substringFromIndex:8]; }
@@ -395,7 +428,8 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
         NSURL *url = [NSURL URLWithString:cliURL];
         NSString *fallback = (url.host.length && [@[@"http", @"https"] containsObject:url.scheme.lowercaseString])
             ? url.host : cliURL.lastPathComponent;
-        [self openLocation:cliURL title:cliTitle.length ? cliTitle : fallback referrer:cliReferrer subFile:cliSub];
+        [self openLocation:cliURL title:cliTitle.length ? cliTitle : fallback referrer:cliReferrer
+                      origin:cliOrigin subFile:cliSub audioFile:cliAudio forceHLS:cliForceHLS];
     }
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
@@ -413,6 +447,7 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     [self.media shutdown];
 }
 - (void)windowWillClose:(NSNotification *)notification {
+    [self.media stopPlaybackRipple];
     [self resetSeekPreview];
     if (self.edge) [self setEdgeFullscreen:NO];
     [self pointerLeftStage];
@@ -430,38 +465,38 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     [application replyToOpenOrPrint:path ? NSApplicationDelegateReplySuccess : NSApplicationDelegateReplyFailure];
 }
 - (void)buildWelcome {
-    self.welcome = Panel(Color(0x11121C), 0);
-    self.backdrop = [CAGradientLayer layer];
-    self.backdrop.type = kCAGradientLayerRadial;
-    self.backdrop.colors = @[(id)Color(0x403448).CGColor, (id)Color(0x222738).CGColor, (id)Color(0x0E111B).CGColor];
-    self.backdrop.locations = @[@0, @0.44, @1];
-    self.backdrop.startPoint = CGPointMake(0.5, 0.59);
-    self.backdrop.endPoint = CGPointMake(1.0, 1.0);
-    [self.welcome.layer addSublayer:self.backdrop];
+    self.welcome = [[WelcomeBackdrop alloc] initWithFrame:NSZeroRect];
+    self.welcome.wantsLayer = YES;
+    self.welcome.layer.backgroundColor = Color(0x152637).CGColor;
     [self.stage addSubview:self.welcome];
 
-    self.badge = [[GlassPanel alloc] initWithRadius:25 tint:[Accent() colorWithAlphaComponent:0.20] interactive:NO];
-    NSImageView *mark = [NSImageView imageViewWithImage:Symbol(@"play.rectangle", @"Video", 32)];
-    mark.contentTintColor = Accent();
-    Place(mark, 15, 15, 40, 40);
-    [self.badge.contents addSubview:mark];
-    [self.welcome addSubview:self.badge];
+    self.welcomeGlass = [[GlassPanel alloc] initWithRadius:34
+                                                     tint:[Color(0x16263C) colorWithAlphaComponent:0.58]
+                                              interactive:YES];
+    [self.welcome addSubview:self.welcomeGlass];
 
-    self.headline = Label(@"Open a video", 40, NSFontWeightSemibold, Ink());
-    self.headline.alignment = NSTextAlignmentCenter;
-    [self.welcome addSubview:self.headline];
+    self.headline = Label(@"Framecut", 64, NSFontWeightSemibold, NSColor.whiteColor);
+    self.welcomeDetail = Label(@"Drop a video here to start watching.", 15, NSFontWeightMedium, Color(0xEDF3FA));
+    self.welcomeDetail.maximumNumberOfLines = 2;
+    self.welcomeDetail.lineBreakMode = NSLineBreakByWordWrapping;
 
-    self.welcomeDetail = Label(@"Drop a movie here or paste a streaming link.", 14, NSFontWeightRegular, Muted());
-    self.welcomeDetail.alignment = NSTextAlignmentCenter;
-    [self.welcome addSubview:self.welcomeDetail];
-
-    self.welcomeOpen = [self button:@"Open File" symbol:@"folder" action:@selector(openFile:)];
-    [self styleWelcomeButton:self.welcomeOpen primary:YES];
-    [self.welcome addSubview:self.welcomeOpen];
-
-    self.welcomeLink = [self button:@"Open Link" symbol:@"link" action:@selector(openLink:)];
-    [self styleWelcomeButton:self.welcomeLink primary:NO];
-    [self.welcome addSubview:self.welcomeLink];
+    self.welcomeOpen = [self welcomeButton:@"Open File" symbol:@"folder" action:@selector(openFile:) primary:YES];
+    self.welcomeOpen.toolTip = @"Open File (⌘O)";
+    self.welcomeLink = [self welcomeButton:@"Open Link" symbol:@"link" action:@selector(openLink:) primary:NO];
+    self.welcomeLink.toolTip = @"Open Link (⌘L)";
+    for (NSView *view in @[self.headline, self.welcomeDetail, self.welcomeOpen, self.welcomeLink]) {
+        [self.welcomeGlass.contents addSubview:view];
+    }
+}
+- (void)layoutWelcomeWithWidth:(CGFloat)width height:(CGFloat)height {
+    Place(self.welcome, 0, 0, width, height);
+    CGFloat margin = round(fmin(72, fmax(30, width * 0.057)));
+    CGFloat bottom = round(fmin(94, fmax(34, height * 0.105)));
+    Place(self.welcomeGlass, margin, bottom, 398, 224);
+    Place(self.headline, 25, 124, 346, 78);
+    Place(self.welcomeDetail, 28, 77, 342, 42);
+    Place(self.welcomeOpen, 26, 25, 139, 40);
+    Place(self.welcomeLink, 175, 25, 139, 40);
 }
 - (void)buildChrome {
     NSColor *glassTint = [Color(0x181B24) colorWithAlphaComponent:0.32];
@@ -553,17 +588,7 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
         Place(self.pipReturnButton, 3, 3, 36, 34);
         return;
     }
-    Place(self.welcome, 0, 0, width, height);
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    self.backdrop.frame = self.welcome.bounds;
-    [CATransaction commit];
-    CGFloat middle = round(height * 0.5);
-    Place(self.badge, round(width / 2 - 35), middle + 50, 70, 70);
-    Place(self.headline, 30, middle - 8, width - 60, 52);
-    Place(self.welcomeDetail, 35, middle - 42, width - 70, 36);
-    Place(self.welcomeOpen, round(width / 2 - 140), middle - 98, 132, 42);
-    Place(self.welcomeLink, round(width / 2 + 8), middle - 98, 132, 42);
+    [self layoutWelcomeWithWidth:width height:height];
 
     BOOL fullscreen = self.edge || self.standard;
     Place(self.header, 0, height - 52, width, 52);
@@ -645,25 +670,33 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     }];
 }
 - (void)openLocation:(NSString *)location title:(NSString *)title {
-    [self openLocation:location title:title referrer:nil subFile:nil];
+    [self openLocation:location title:title referrer:nil origin:nil subFile:nil audioFile:nil forceHLS:NO];
 }
-- (void)openLocation:(NSString *)location title:(NSString *)title referrer:(NSString *)referrer subFile:(NSString *)subFile {
+- (void)openLocation:(NSString *)location title:(NSString *)title referrer:(NSString *)referrer
+              origin:(NSString *)origin subFile:(NSString *)subFile audioFile:(NSString *)audioFile forceHLS:(BOOL)forceHLS {
     [self.window makeKeyAndOrderFront:nil];
     if (self.media.failure) {
         [self showError:@"Can’t start playback" detail:self.media.failure];
         return;
     }
     [self resetSeekPreview];
+    [self.playbackFeedback removeFromSuperlayer];
+    [self.media stopPlaybackRipple];
     self.mediaLocation = location;
     self.sourceTitle = title;
     self.pendingSubFile = subFile.length ? subFile : nil;
+    self.pendingAudioFile = audioFile.length ? audioFile : nil;
     self.loading = YES;
     self.loaded = NO;
     self.seekDisplayUntil = 0;
     [self resetCrop:nil];
     [self.media set:@"audio-delay" value:@"0"];
     [self.media set:@"sub-delay" value:@"0"];
-    [self.media set:@"referrer" value:referrer.length ? referrer : @""];
+    [self.media set:@"referrer" value:referrer ?: @""];
+    NSCharacterSet *headerSeparators = [NSCharacterSet characterSetWithCharactersInString:@",\r\n"];
+    BOOL hasOrigin = origin.length && [origin rangeOfCharacterFromSet:headerSeparators].location == NSNotFound;
+    [self.media set:@"http-header-fields" value:hasOrigin ? [@"Origin: " stringByAppendingString:origin] : @""];
+    [self.media set:@"demuxer-lavf-format" value:forceHLS ? @"hls" : @""];
     [self.media set:@"force-media-title" value:title.length ? title : @""];
     [self.media set:@"pause" value:@"no"];
     [self.media set:@"vid" value:@"auto"];
@@ -678,6 +711,12 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
         case MPV_EVENT_FILE_LOADED:
             self.loaded = YES;
             self.loading = NO;
+            [self.media set:@"demuxer-lavf-format" value:@""];
+            if (self.pendingAudioFile.length) {
+                NSString *audio = self.pendingAudioFile;
+                self.pendingAudioFile = nil;
+                [self.media command:@[@"audio-add", audio, @"select"]];
+            }
             if (self.pendingSubFile.length) {
                 NSString *sub = self.pendingSubFile;
                 self.pendingSubFile = nil;
@@ -704,18 +743,19 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     }
 }
 - (void)playbackFailed:(int)error {
+    [self.media stopPlaybackRipple];
     [self resetSeekPreview];
     if (self.nativePicture) [self.nativePicture stop];
     if (self.pictureInPicture) [self endPictureInPicture];
     self.loaded = self.loading = NO;
     [self updateState];
-    self.headline.stringValue = @"Couldn’t play this video";
-    self.welcomeDetail.stringValue = [NSString stringWithFormat:@"%@. Open another file or link.", [self.media errorText:error].capitalizedString];
+    self.welcomeDetail.stringValue = [NSString stringWithFormat:@"Couldn’t play this video. %@.",
+                                      [self.media errorText:error].capitalizedString];
 }
 - (void)updateState {
     self.welcome.hidden = self.loaded || self.pictureInPicture;
-    self.headline.stringValue = self.loading ? @"Opening video…" : @"Open a video";
-    self.welcomeDetail.stringValue = self.loading ? self.sourceTitle ?: @"" : @"Drop a movie here or paste a streaming link.";
+    self.welcomeDetail.stringValue = self.loading ? [NSString stringWithFormat:@"Opening %@…", self.sourceTitle ?: @"video"] :
+        @"Drop a video here to start watching.";
     self.welcomeOpen.hidden = self.welcomeLink.hidden = self.loading;
     self.filename.stringValue = self.loaded ? ([self.media string:@"media-title"] ?: self.sourceTitle ?: @"") : @"";
     self.sourceGlass.hidden = !self.loaded;
@@ -735,12 +775,17 @@ typedef NS_ENUM(NSUInteger, PictureReturnMode) {
     BOOL atSide = canHide && self.window.isKeyWindow && self.pointerAtFullscreenSide;
     BOOL autoHide = (canHide || (self.pictureInPicture && self.loaded)) && !paused && expired && !nearControls;
     [self setSideCursorHidden:atSide];
-    BOOL hide = atSide || autoHide;
+    BOOL hide = self.onScreenControlsHidden || atSide || autoHide;
     if (!self.controls.hidden && autoHide && !atSide && fullscreen && self.window.isKeyWindow)
         [NSCursor setHiddenUntilMouseMoves:YES];
     self.controls.hidden = !self.loaded || hide;
     if (self.controls.hidden) [self hideSeekPreview];
-    self.header.hidden = self.edge || self.pictureInPicture || hide;
+    self.header.hidden = !self.loaded || self.edge || self.pictureInPicture || hide;
+}
+- (void)toggleOnScreenControls:(id)sender {
+    self.onScreenControlsHidden = !self.onScreenControlsHidden;
+    if (self.onScreenControlsHidden) [self.videoSettings close];
+    [self activity];
 }
 - (void)activity {
     self.lastMouse = NSProcessInfo.processInfo.systemUptime;
@@ -837,13 +882,66 @@ static NSString *TimeString(double seconds) {
     }
     [self refreshVisibility];
 }
-- (void)togglePlay:(id)sender {
-    if (!self.loaded) return;
-    if ([[self.media string:@"eof-reached"] isEqualToString:@"yes"]) {
-        [self.media command:@[@"seek", @"0", @"absolute+exact"]];
-        [self.media set:@"pause" value:@"no"];
+- (void)showReducedMotionPlaybackFeedbackPaused:(BOOL)paused {
+    [self.playbackFeedback removeFromSuperlayer];
+    CALayer *ripple = [CALayer layer];
+    ripple.bounds = NSMakeRect(0, 0, 60, 60);
+    ripple.position = NSMakePoint(NSMidX(self.stage.bounds), NSMidY(self.stage.bounds));
+    ripple.zPosition = 10;
+    ripple.opacity = 0;
+
+    CALayer *disc = [CALayer layer];
+    disc.frame = ripple.bounds;
+    disc.cornerRadius = 30;
+    disc.backgroundColor = [Color(0x141618) colorWithAlphaComponent:0.72].CGColor;
+    [ripple addSublayer:disc];
+
+    CAShapeLayer *glyph = [CAShapeLayer layer];
+    glyph.frame = disc.bounds;
+    glyph.fillColor = NSColor.whiteColor.CGColor;
+    CGMutablePathRef path = CGPathCreateMutable();
+    if (paused) {
+        CGPathAddRoundedRect(path, NULL, NSMakeRect(21, 19, 6, 22), 1.6, 1.6);
+        CGPathAddRoundedRect(path, NULL, NSMakeRect(33, 19, 6, 22), 1.6, 1.6);
     } else {
-        [self.media command:@[@"cycle", @"pause"]];
+        CGPathMoveToPoint(path, NULL, 23, 18);
+        CGPathAddLineToPoint(path, NULL, 42, 30);
+        CGPathAddLineToPoint(path, NULL, 23, 42);
+        CGPathCloseSubpath(path);
+    }
+    glyph.path = path;
+    CGPathRelease(path);
+    [disc addSublayer:glyph];
+
+    CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+    fade.values = @[@1, @1, @0];
+    fade.keyTimes = @[@0, @0.25, @1];
+    fade.duration = 0.5;
+    fade.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear],
+                             [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]];
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{ [ripple removeFromSuperlayer]; }];
+    self.playbackFeedback = ripple;
+    [self.stage.layer addSublayer:ripple];
+    [ripple addAnimation:fade forKey:@"fade"];
+    [CATransaction commit];
+}
+- (void)togglePlay:(id)sender {
+    [self togglePlaybackAt:CGPointMake(0.5, 0.5)];
+}
+- (void)togglePlaybackAt:(CGPoint)origin {
+    if (!self.loaded) return;
+    BOOL atEnd = [[self.media string:@"eof-reached"] isEqualToString:@"yes"];
+    BOOL pause = !atEnd && ![[self.media string:@"pause"] isEqualToString:@"yes"];
+    if (atEnd) [self.media command:@[@"seek", @"0", @"absolute+exact"]];
+    if ([self.media set:@"pause" value:pause ? @"yes" : @"no"] >= 0) {
+        if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+            [self.media stopPlaybackRipple];
+            [self showReducedMotionPlaybackFeedbackPaused:pause];
+        } else {
+            [self.playbackFeedback removeFromSuperlayer];
+            [self.media beginPlaybackRippleAt:origin];
+        }
     }
     [self activity];
 }
@@ -997,18 +1095,34 @@ static NSString *TimeString(double seconds) {
     }
     if (event.clickCount == 2) [self toggleEdge:nil];
 }
-- (void)surfaceRightClick {
+- (void)surfaceRightClick:(NSEvent *)event {
     if (!self.loaded) return;
     [self hideSeekPreview];
-    [self togglePlay:nil];
+    NSPoint point = [self.stage convertPoint:event.locationInWindow fromView:nil];
+    NSSize size = self.stage.bounds.size;
+    [self togglePlaybackAt:CGPointMake(point.x / fmax(1, size.width), point.y / fmax(1, size.height))];
 }
 - (void)installKeys {
     __weak Player *weakSelf = self;
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
         Player *player = weakSelf;
-        if (event.window != player.window || player.window.attachedSheet ||
-            (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))) return event;
+        if (event.window != player.window || player.window.attachedSheet) return event;
+        NSEventModifierFlags modifiers = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+                                                               NSEventModifierFlagOption | NSEventModifierFlagShift);
+        NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+        if (modifiers == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && [key isEqualToString:@"h"]) {
+            if (!event.isARepeat) [player toggleOnScreenControls:nil];
+            return nil;
+        }
+        if (modifiers & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption)) return event;
         if (event.keyCode == 53 && [player leaveFullscreen]) return nil;
+        if (!(modifiers & NSEventModifierFlagShift) && [key isEqualToString:@"f"] &&
+            ![player.window.firstResponder isKindOfClass:NSTextView.class]) {
+            if (!event.isARepeat && !player.transitioning) {
+                if (player.pictureInPicture || ![player leaveFullscreen]) [player toggleEdge:nil];
+            }
+            return nil;
+        }
         if (!player.loaded) return event;
         if ([player.window.firstResponder isKindOfClass:NSControl.class] && event.keyCode == 49) return event;
         switch (event.keyCode) {
@@ -1510,6 +1624,9 @@ static NSString *TimeString(double seconds) {
     [self setEdgeFullscreen:!self.edge];
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(toggleOnScreenControls:)) {
+        item.title = self.onScreenControlsHidden ? @"Show On-Screen Controls" : @"Hide On-Screen Controls";
+    }
     if (item.action == @selector(togglePictureInPicture:))
         return !self.transitioning && (self.loaded || self.pictureInPicture || self.nativePicture != nil);
     if (item.action == @selector(selectRetroFilter:) && item.representedObject)
@@ -1767,6 +1884,8 @@ static NSString *TimeString(double seconds) {
     [playback addItem:NSMenuItem.separatorItem];
     [self append:playback title:@"Add Subtitle File…" action:@selector(addSubtitle:) key:@"s" mods:cmd | NSEventModifierFlagShift target:self];
     NSMenu *view = [self menu:@"View" parent:bar];
+    [self append:view title:@"Hide On-Screen Controls" action:@selector(toggleOnScreenControls:) key:@"h"
+              mods:cmd | NSEventModifierFlagShift target:self];
     [self append:view title:@"Picture in Picture" action:@selector(togglePictureInPicture:) key:@"p"
               mods:cmd | NSEventModifierFlagShift target:self];
     [self append:view title:@"Standard Fullscreen" action:@selector(toggleStandard:) key:@"f" mods:cmd | NSEventModifierFlagControl target:self];

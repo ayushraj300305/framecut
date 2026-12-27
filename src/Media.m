@@ -92,6 +92,8 @@ static double MeasureBorders(GLint framebuffer, const GLint viewport[4]) {
     return vertical > 0 && horizontal > 0 ? fmax(vertical, horizontal) : 0;
 }
 
+static const CFTimeInterval PlaybackRippleDuration = 0.84;
+
 @interface VideoLayer : CAOpenGLLayer {
     CGLPixelFormatObj _format;
     CGLContextObj _gl;
@@ -112,6 +114,10 @@ static double MeasureBorders(GLint framebuffer, const GLint viewport[4]) {
     GLint _uTime;
     GLint _uMode;
     GLint _uIntensity;
+    GLint _uRipplePhase;
+    GLint _uRippleOrigin;
+    CFTimeInterval _rippleStart;
+    CGPoint _rippleOrigin;
     CFTimeInterval _startTime;
     __weak AVSampleBufferDisplayLayer *_pipLayer;
     CVPixelBufferPoolRef _pipPool;
@@ -131,9 +137,10 @@ static double MeasureBorders(GLint framebuffer, const GLint viewport[4]) {
 - (void)setRetroFilter:(NSInteger)filter;
 - (void)setRetroIntensity:(double)intensity;
 - (void)setPictureLayer:(AVSampleBufferDisplayLayer *)layer;
+- (void)setRippleStart:(CFTimeInterval)start origin:(CGPoint)origin;
 @end
 
-static const char *RetroVertexShader =
+static const char *VideoVertexShader =
     "#version 150 core\n"
     "out vec2 vUV;\n"
     "void main() {\n"
@@ -142,7 +149,7 @@ static const char *RetroVertexShader =
     "    gl_Position = vec4(pos, 0.0, 1.0);\n"
     "}\n";
 
-static const char *RetroFragmentShader =
+static const char *VideoFragmentShader =
     "#version 150 core\n"
     "in vec2 vUV;\n"
     "out vec4 fragColor;\n"
@@ -151,6 +158,45 @@ static const char *RetroFragmentShader =
     "uniform float uTime;\n"
     "uniform int uMode;\n"
     "uniform float uIntensity;\n"
+    "uniform float uRipplePhase;\n"
+    "uniform vec2 uRippleOrigin;\n"
+    "float bell(float distance, float width) {\n"
+    "    float x = distance / width;\n"
+    "    return exp(-x * x);\n"
+    "}\n"
+    "vec2 glassRefraction(vec2 uv, out vec2 lighting) {\n"
+    "    lighting = vec2(0.0);\n"
+    "    if (uRipplePhase < 0.0) return uv;\n"
+    "\n"
+    "    // Use the short screen dimension as the unit so the wave stays circular.\n"
+    "    vec2 aspect = uResolution / min(uResolution.x, uResolution.y);\n"
+    "    vec2 offset = (uv - uRippleOrigin) * aspect;\n"
+    "    float radius = length(offset);\n"
+    "    vec2 direction = offset / max(radius, 0.001);\n"
+    "    float span = length(max(uRippleOrigin, 1.0 - uRippleOrigin) * aspect);\n"
+    "    float phase = uRipplePhase;\n"
+    "    float distance = radius - mix(0.0, span + 0.29, phase);\n"
+    "    float strength = smoothstep(0.0, 0.10, phase) * (1.0 - smoothstep(0.68, 1.0, phase));\n"
+    "    strength *= smoothstep(0.0, 0.075, radius);\n"
+    "\n"
+    "    // A rounded leading ridge and a broader trough give the wave a lens profile.\n"
+    "    float ridge = bell(distance, mix(0.042, 0.070, phase));\n"
+    "    float trough = bell(distance + 0.085, mix(0.072, 0.120, phase));\n"
+    "    float echo = bell(distance + 0.195, 0.075);\n"
+    "    float bend = (ridge - 0.81 * trough + 0.24 * echo) * 0.083 * strength;\n"
+    "    vec2 sampleUV = uv + direction * bend / aspect;\n"
+    "\n"
+    "    float facing = dot(direction, vec2(-0.45, 0.893));\n"
+    "    float rim = bell(distance - 0.026, 0.027);\n"
+    "    lighting.x = strength * (rim * (0.065 + 0.060 * max(facing, 0.0)) + 0.034 * ridge);\n"
+    "    lighting.y = strength * (0.105 * trough + 0.035 * rim * max(-facing, 0.0));\n"
+    "\n"
+    "    // Reflect samples at the boundary rather than stretching the last row of pixels.\n"
+    "    return 1.0 - abs(1.0 - mod(sampleUV, 2.0));\n"
+    "}\n"
+    "vec3 glassLighting(vec3 color, vec2 lighting) {\n"
+    "    return color * (1.0 - lighting.y) + max(vec3(1.0) - color, vec3(0.0)) * lighting.x;\n"
+    "}\n"
     "float hash(vec2 p) {\n"
     "    p = fract(p * vec2(123.34, 456.21));\n"
     "    p += dot(p, p + 45.32);\n"
@@ -180,9 +226,13 @@ static const char *RetroFragmentShader =
     "    return acc * 0.125;\n"
     "}\n"
     "void main() {\n"
-    "    vec3 clean = texture(uTex, vUV).rgb;\n"
+    "    vec2 lighting;\n"
+    "    vec2 sampleUV = glassRefraction(vUV, lighting);\n"
     "    float k = clamp(uIntensity, 0.0, 1.0);\n"
-    "    if (uMode == 0 || k <= 0.001) { fragColor = vec4(clean, 1.0); return; }\n"
+    "    if (uMode == 0 || k <= 0.001) {\n"
+    "        fragColor = vec4(glassLighting(texture(uTex, sampleUV).rgb, lighting), 1.0);\n"
+    "        return;\n"
+    "    }\n"
     "    vec2 texel = 1.0 / max(uResolution, vec2(1.0));\n"
     "    float curve = 0.06, radius = 0.08, ca = 0.0018, scanDensity = 240.0;\n"
     "    float scanStrength = 0.24, maskStrength = 0.14, maskScale = 3.0;\n"
@@ -245,7 +295,8 @@ static const char *RetroFragmentShader =
     "        scanDensity = 320.0; scanStrength = 0.19; maskStrength = 0.17; maskScale = 2.0;\n"
     "        grainAmt = 0.018; vigStrength = 0.20; bloomAmt = 0.26; flickerAmt = 0.007; gain = 1.15;\n"
     "    }\n"
-    "    vec2 uv = barrel(vUV, curve * k);\n"
+    "    vec3 clean = texture(uTex, sampleUV).rgb;\n"
+    "    vec2 uv = barrel(sampleUV, curve * k);\n"
     "    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {\n"
     "        fragColor = vec4(0.0, 0.0, 0.0, 1.0); return;\n"
     "    }\n"
@@ -347,7 +398,7 @@ static const char *RetroFragmentShader =
     "    col *= (1.0 + sin(uTime * 59.0) * flickerAmt * k) * mix(1.0, gain, k);\n"
     "    vec2 vd = uv - 0.5;\n"
     "    col *= clamp(1.0 - dot(vd, vd) * vigStrength * 2.2 * k, 0.15, 1.0) * bezel;\n"
-    "    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);\n"
+    "    fragColor = vec4(clamp(glassLighting(col, lighting), 0.0, 1.0), 1.0);\n"
     "}\n";
 
 static GLuint CompileShader(GLenum type, const char *source) {
@@ -367,8 +418,8 @@ static void WakeVideo(void *context) {
 @implementation VideoLayer
 - (void)setupShader {
     if (_shader) return;
-    GLuint vs = CompileShader(GL_VERTEX_SHADER, RetroVertexShader);
-    GLuint fs = CompileShader(GL_FRAGMENT_SHADER, RetroFragmentShader);
+    GLuint vs = CompileShader(GL_VERTEX_SHADER, VideoVertexShader);
+    GLuint fs = CompileShader(GL_FRAGMENT_SHADER, VideoFragmentShader);
     if (!vs || !fs) {
         if (vs) glDeleteShader(vs);
         if (fs) glDeleteShader(fs);
@@ -389,6 +440,8 @@ static void WakeVideo(void *context) {
     _uTime = glGetUniformLocation(_shader, "uTime");
     _uMode = glGetUniformLocation(_shader, "uMode");
     _uIntensity = glGetUniformLocation(_shader, "uIntensity");
+    _uRipplePhase = glGetUniformLocation(_shader, "uRipplePhase");
+    _uRippleOrigin = glGetUniformLocation(_shader, "uRippleOrigin");
     glGenVertexArrays(1, &_vao);
 }
 - (BOOL)ensureFBOForWidth:(GLint)width height:(GLint)height {
@@ -423,6 +476,13 @@ static void WakeVideo(void *context) {
 }
 - (void)setRetroIntensity:(double)intensity {
     _retroIntensity = fmax(0.0, fmin(1.0, intensity));
+    [self setNeedsDisplay];
+}
+- (void)setRippleStart:(CFTimeInterval)start origin:(CGPoint)origin {
+    CGLLockContext(_gl);
+    _rippleStart = start;
+    _rippleOrigin = origin;
+    CGLUnlockContext(_gl);
     [self setNeedsDisplay];
 }
 - (void)setPictureLayer:(AVSampleBufferDisplayLayer *)layer {
@@ -670,11 +730,15 @@ static void WakeVideo(void *context) {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     if (_render && viewport[2] > 0 && viewport[3] > 0) {
-        BOOL useFilter = (_retroFilter > 0 && _retroIntensity > 0.001);
-        if (useFilter) [self setupShader];
-        useFilter = useFilter && _shader != 0 && [self ensureFBOForWidth:viewport[2] height:viewport[3]];
-        GLint renderTarget = useFilter ? (GLint)_fbo : framebuffer;
-        if (useFilter) {
+        CFTimeInterval now = CACurrentMediaTime();
+        double phase = (now - _rippleStart) / PlaybackRippleDuration;
+        BOOL rippling = _rippleStart > 0 && phase < 1;
+        BOOL filtered = _retroFilter > 0 && _retroIntensity > 0.001;
+        BOOL postProcess = rippling || filtered;
+        if (postProcess) [self setupShader];
+        postProcess = postProcess && _shader != 0 && [self ensureFBOForWidth:viewport[2] height:viewport[3]];
+        GLint renderTarget = postProcess ? (GLint)_fbo : framebuffer;
+        if (postProcess) {
             glBindFramebuffer(GL_FRAMEBUFFER, _fbo);
             glViewport(0, 0, viewport[2], viewport[3]);
             glClearColor(0, 0, 0, 1);
@@ -690,12 +754,13 @@ static void WakeVideo(void *context) {
         api_mpv_render_context_update(_render);
         int status = api_mpv_render_context_render(_render, parameters);
         if (_borderMeasurement) {
-            double scale = status >= 0 ? MeasureBorders(renderTarget, viewport) : 0;
+            GLint renderViewport[] = {0, 0, viewport[2], viewport[3]};
+            double scale = status >= 0 ? MeasureBorders(renderTarget, postProcess ? renderViewport : viewport) : 0;
             void (^completion)(double) = _borderMeasurement;
             _borderMeasurement = nil;
             dispatch_async(dispatch_get_main_queue(), ^{ completion(scale); });
         }
-        if (useFilter) {
+        if (postProcess) {
             glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
             glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
             glClearColor(0, 0, 0, 1);
@@ -707,9 +772,11 @@ static void WakeVideo(void *context) {
             glBindTexture(GL_TEXTURE_2D, _fboTex);
             glUniform1i(_uTex, 0);
             glUniform2f(_uResolution, (GLfloat)viewport[2], (GLfloat)viewport[3]);
-            glUniform1f(_uTime, (GLfloat)(CACurrentMediaTime() - _startTime));
+            glUniform1f(_uTime, (GLfloat)(now - _startTime));
             glUniform1i(_uMode, (GLint)_retroFilter);
             glUniform1f(_uIntensity, (GLfloat)_retroIntensity);
+            glUniform1f(_uRipplePhase, rippling ? (GLfloat)phase : -1.0f);
+            glUniform2f(_uRippleOrigin, (GLfloat)_rippleOrigin.x, (GLfloat)_rippleOrigin.y);
             glBindVertexArray(_vao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
             glBindVertexArray(0);
@@ -778,6 +845,9 @@ static void WakeVideo(void *context) {
 @interface Media () {
     mpv_handle *_player;
     atomic_bool _pending;
+    CFTimeInterval _rippleStartedAt;
+    CADisplayLink *_rippleDisplayLink API_AVAILABLE(macos(14.0));
+    NSTimer *_rippleTimer;
 }
 @property (nonatomic, strong) MediaSurface *surface;
 @property (nonatomic, copy, readwrite) NSString *failure;
@@ -847,6 +917,46 @@ static void WakeEvents(void *context) {
 - (void)setRetroIntensity:(double)retroIntensity {
     _retroIntensity = fmax(0.0, fmin(1.0, retroIntensity));
     [self.surface.videoLayer setRetroIntensity:_retroIntensity];
+}
+- (void)redrawPlaybackRipple:(id)sender {
+    [self.surface.videoLayer setNeedsDisplay];
+}
+- (void)beginPlaybackRippleAt:(CGPoint)origin {
+    if (!self.surface.videoLayer) return;
+    CFTimeInterval start = CACurrentMediaTime();
+    _rippleStartedAt = start;
+    origin.x = fmin(1, fmax(0, origin.x));
+    origin.y = fmin(1, fmax(0, origin.y));
+    [self.surface.videoLayer setRippleStart:start origin:origin];
+    if (@available(macOS 14.0, *)) {
+        if (!_rippleDisplayLink) {
+            _rippleDisplayLink = [self.view displayLinkWithTarget:self selector:@selector(redrawPlaybackRipple:)];
+            [_rippleDisplayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        }
+    } else if (!_rippleTimer) {
+        _rippleTimer = [NSTimer timerWithTimeInterval:1.0 / 60.0 target:self
+                                             selector:@selector(redrawPlaybackRipple:) userInfo:nil repeats:YES];
+        [NSRunLoop.mainRunLoop addTimer:_rippleTimer forMode:NSRunLoopCommonModes];
+    }
+
+    // End the effect even if the window becomes hidden and the display link stops firing.
+    __weak Media *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, PlaybackRippleDuration * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        Media *media = weakSelf;
+        if (media && media->_rippleStartedAt == start) [media stopPlaybackRipple];
+    });
+}
+- (void)stopPlaybackRipple {
+    if (_rippleStartedAt == 0) return;
+    _rippleStartedAt = 0;
+    if (@available(macOS 14.0, *)) {
+        [_rippleDisplayLink invalidate];
+        _rippleDisplayLink = nil;
+    }
+    [_rippleTimer invalidate];
+    _rippleTimer = nil;
+    [self.surface.videoLayer setRippleStart:0 origin:CGPointZero];
 }
 - (void)attachPictureLayer:(AVSampleBufferDisplayLayer *)layer {
     [self.surface.videoLayer setPictureLayer:layer];
@@ -943,6 +1053,7 @@ static void WakeEvents(void *context) {
     return api_mpv_error_string ? @(api_mpv_error_string(error)) : @"Playback engine unavailable";
 }
 - (void)shutdown {
+    [self stopPlaybackRipple];
     if (!_player) return;
     api_mpv_set_wakeup_callback(_player, NULL, NULL);
     [self.surface.videoLayer shutdown];

@@ -9,6 +9,8 @@
 @property (nonatomic, copy) void (^onEvent)(mpv_event *);
 @property (nonatomic) NSInteger retroFilter;
 @property (nonatomic) double retroIntensity;
+- (void)beginPlaybackRippleAt:(CGPoint)origin;
+- (void)stopPlaybackRipple;
 - (void)attachPictureLayer:(AVSampleBufferDisplayLayer *)layer;
 - (void)detachPictureLayer;
 - (int)command:(NSArray<NSString *> *)arguments;

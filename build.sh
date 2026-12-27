@@ -13,7 +13,8 @@ xcrun clang -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-d
     "$source_dir/main.m" "$source_dir/Media.m" "$source_dir/NativePicture.m" -o "$app_path/Contents/MacOS/Framecut"
 
 cp "$source_dir/Info.plist" "$app_path/Contents/"
-cp "$source_dir/Framecut.icns" "$app_path/Contents/Resources/"
+cp "$source_dir/Framecut.icns" "$source_dir/WelcomeBridge.jpg" \
+    "$app_path/Contents/Resources/"
 cp "$project_dir/LICENSE" "$project_dir/THIRD-PARTY.md" "$app_path/Contents/Resources/"
 codesign --force --sign - "$app_path"
 codesign --verify --strict "$app_path"
